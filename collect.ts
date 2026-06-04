@@ -80,6 +80,11 @@ function download(url: string, dest: string): void {
   }
 }
 
+// yt-dlp 调用方式:优先 PATH 上的 yt-dlp(Docker 容器装的),否则 uvx yt-dlp(本机)
+function ytdlpBase(): string[] {
+  return spawnSync("which", ["yt-dlp"]).status === 0 ? ["yt-dlp"] : ["uvx", "yt-dlp"];
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function deepFind(obj: any, tweetId: string): any {
   if (!obj || typeof obj !== "object") return null;
@@ -301,8 +306,10 @@ export async function collect(url: string): Promise<string> {
   // 下视频(yt-dlp,自动跟随转推/合并 HLS)
   if (hasVideo) {
     console.log("yt-dlp 下载视频...");
-    const r = spawnSync("uvx", [
-      "yt-dlp", "--no-playlist", "--merge-output-format", "mp4", "-f", "bv*+ba/best",
+    const base = ytdlpBase();
+    const r = spawnSync(base[0], [
+      ...base.slice(1),
+      "--no-playlist", "--merge-output-format", "mp4", "-f", "bv*+ba/best",
       "-o", path.join(folder, "media/video.%(ext)s"), url,
     ], { stdio: "inherit" });
     if (r.status !== 0 || !fs.existsSync(path.join(folder, "media/video.mp4"))) {
