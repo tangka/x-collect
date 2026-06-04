@@ -1,0 +1,24 @@
+{
+  "name": "x-collect",
+  "version": "1.0.0",
+  "description": "X 源采集通道:抓推 → 翻译 → 下媒体 → 素材库/<date>_<handle>_<id>/{content.md, post.json, media/}",
+  "type": "commonjs",
+  "scripts": {
+    "collect": "node dist/collect/index.js",
+    "monitor": "node dist/monitor/index.js",
+    "export-cookies": "node dist/export-cookies/index.js",
+    "build": "ncc build collect.ts -o dist/collect --quiet && ncc build monitor.ts -o dist/monitor --quiet && ncc build export-cookies.ts -o dist/export-cookies --quiet"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "better-sqlite3": "^12.10.0",
+    "dotenv": "^17.4.2",
+    "puppeteer-core": "^25.1.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^25.9.1",
+    "@vercel/ncc": "^0.38.4",
+    "typescript": "^6.0.3"
+  }
+}
