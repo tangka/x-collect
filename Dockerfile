@@ -1,5 +1,9 @@
 FROM node:20-slim
 
+# 换阿里云 apt 源(国内快,不走 fastly CDN;bookworm 用 deb822 格式)
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null || true
+
 # chromium(抓推)+ CJK 字体 + ffmpeg(yt-dlp 合并视频)+ yt-dlp 静态二进制(下视频)
 RUN apt-get update && apt-get install -y \
     chromium \

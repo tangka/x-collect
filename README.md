@@ -17,3 +17,20 @@ node dist/collect/index.js "https://x.com/.../status/..."
 - 视频下载用 `uvx yt-dlp`;需 `http(s)_proxy`,私有视频需 Chrome 登录 X。
 
 `monitor`:盯 `watchlist.json` 自动采。详见 SKILL.md。
+
+## 自动化:本机定时监控(launchd,推荐)
+
+单机 Mac 不必上 Docker —— monitor 直接用本机 Chrome 跑。`run-monitor.sh` 设好 PATH/代理/日志,launchd 每 4 小时触发:
+
+```bash
+# 安装(plist 见下;改路径为你的)
+launchctl load -w ~/Library/LaunchAgents/com.tangka.x-collect-monitor.plist
+launchctl kickstart -k gui/$(id -u)/com.tangka.x-collect-monitor   # 立即跑一次验证
+tail -f data/monitor.log
+# 卸载
+launchctl unload ~/Library/LaunchAgents/com.tangka.x-collect-monitor.plist
+```
+
+plist 关键:`ProgramArguments`=`run-monitor.sh`,`StartInterval`=14400(4h),`RunAtLoad`=true,日志落 `data/`。
+
+> Docker(`Dockerfile`/`docker-compose.yml`)留作**无 Chrome 的服务器环境**备用;构建会装 chromium(大、国内代理下慢)。单机日常用上面的 launchd 即可。
