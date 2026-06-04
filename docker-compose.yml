@@ -11,9 +11,11 @@ services:
     environment:
       LIBRARY: /library
       CHROME: /usr/bin/chromium
+      X_WATCHLIST: /app/watchlist.json   # 容器内路径(覆盖 .env 的宿主路径)
     volumes:
       - ./dist:/app/dist:ro
       - ./cookies.json:/app/cookies.json:ro
-      - ./watchlist.json:/app/watchlist.json:ro
+      # 订阅清单由主项目持有,X_WATCHLIST(.env)给的是宿主绝对路径,挂进容器固定位置
+      - ${X_WATCHLIST}:/app/watchlist.json:ro
       - ./data:/app/data
       - ${LIBRARY}:/library

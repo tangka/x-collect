@@ -14,7 +14,8 @@ function findRoot(dir: string): string {
 const ROOT = findRoot(__dirname);
 
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const WATCHLIST_FILE = path.join(ROOT, "watchlist.json");
+// 订阅清单优先读 X_WATCHLIST(主项目持有),否则回退 skill 本地 watchlist.json
+const WATCHLIST_FILE = process.env.X_WATCHLIST || path.join(ROOT, "watchlist.json");
 const SEEN_FILE = path.join(ROOT, "data/seen.json");
 
 interface WatchlistEntry {
