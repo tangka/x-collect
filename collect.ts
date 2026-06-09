@@ -8,7 +8,8 @@ import * as path from "path";
 import puppeteer, { CookieParam } from "puppeteer-core";
 import { MediaItem, PostData, QuotedPost } from "./types";
 
-// x-collect:X 源采集通道。抓推 → 翻译 → 下媒体 → 写 素材库/<date>_<handle>_<id>/{content.md, post.json, media/}。
+// x-collect:X 源采集通道。抓推 → 翻译 → 下媒体 → 写 <LIBRARY>/<YYYY-MM-DD>/<date>_<handle>_<id>/{content.md, post.json, media/}。
+// 手动 collect 与 monitor 都按当天目录合并。
 // 修复了旧 x-post-cover 的漏点:媒体(图/视频)、转推全文、长推 note_tweet、引用推。
 
 function findRoot(dir: string): string {
@@ -21,7 +22,7 @@ const ROOT = findRoot(__dirname);
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const COOKIES_DB =
   process.env.COOKIES_DB ?? path.join(process.env.HOME!, "Library/Application Support/Google/Chrome/Default/Cookies");
-const LIBRARY = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
+const LIBRARY_ROOT = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
 const TARGET_LANG = process.env.TARGET_LANG ?? "zh";
 const LANG_NAMES: Record<string, string> = {
   zh: "Chinese", ja: "Japanese", ko: "Korean", fr: "French",
@@ -242,17 +243,44 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
 
 // ---------- 文件夹(按 _<id> 后缀复用,跨 skill 收敛)----------
 
+let runLibrary: string | null = null;
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function dayName(d = new Date()): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function isDayLibrary(dir: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(path.basename(dir));
+}
+
+function getRunLibrary(): string {
+  if (runLibrary) return runLibrary;
+  if (isDayLibrary(LIBRARY_ROOT)) {
+    runLibrary = LIBRARY_ROOT;
+    return runLibrary;
+  }
+
+  runLibrary = path.join(LIBRARY_ROOT, dayName());
+  fs.mkdirSync(runLibrary, { recursive: true });
+  return runLibrary;
+}
+
 function resolveFolder(post: PostData): string {
+  const library = getRunLibrary();
   const date = (() => {
     const d = new Date(post.created_at);
     return isNaN(d.getTime()) ? "0000-00-00" : d.toISOString().slice(0, 10);
   })();
   const handle = post.author.handle.replace(/^@/, "") || "x";
-  const existing = fs.existsSync(LIBRARY)
-    ? fs.readdirSync(LIBRARY).filter(n => n.endsWith(`_${post.tweet_id}`))
+  const existing = fs.existsSync(library)
+    ? fs.readdirSync(library).filter(n => n.endsWith(`_${post.tweet_id}`))
     : [];
   const name = existing[0] ?? `${date}_${handle}_${post.tweet_id}`;
-  const folder = path.join(LIBRARY, name);
+  const folder = path.join(library, name);
   fs.mkdirSync(path.join(folder, "media"), { recursive: true });
   return folder;
 }

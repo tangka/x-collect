@@ -1,5 +1,6 @@
 // post.json 契约:x-collect 产出,x-cover / x-video-subtitle / 主 Agent 消费。
-// 所有相对路径都相对于推文件夹 素材库/<date>_<handle>_<id>/。
+// 所有相对路径都相对于单条素材文件夹:
+// 素材库/<YYYY-MM-DD>/<date>_<handle>_<id>/。
 
 export interface MediaItem {
   type: "photo" | "video" | "animated_gif";

@@ -4,8 +4,9 @@ description: Collect material from an X (Twitter) post — scrape text, translat
 user-invocable: true
 ---
 
-X 源采集通道:抓推文 → 翻译 → 下载**全部媒体(图+视频)** → 写入素材库一个文件夹。
-产物 `素材库/<date>_<handle>_<id>/`:`content.md`(文字+译文)、`post.json`(结构化:作者/文本/指标/媒体/转推/引用)、`media/`(图片 + 视频)。
+X 源采集通道:抓推文 → 翻译 → 下载**全部媒体(图+视频)** → 写入单条素材文件夹。
+手动采集和 monitor 自动采集都按天合并,产物在 `素材库/<YYYY-MM-DD>/<date>_<handle>_<id>/`。
+单条素材内含:`content.md`(文字+译文)、`post.json`(结构化:作者/文本/指标/媒体/转推/引用)、`media/`(图片 + 视频)。
 
 下游:`x-cover` 读 `post.json` 出封面;`x-video-subtitle` 拿 `media/video.mp4` 出中英字幕。三者共用同一文件夹。
 
@@ -33,4 +34,4 @@ cd "$SKILL_DIR"
 node dist/collect/index.js $ARGUMENTS
 ```
 
-报告落地的文件夹路径与采到的媒体数。监控模式:`node dist/monitor/index.js`(盯 `watchlist.json`,新推自动采)。
+报告落地的文件夹路径与采到的媒体数。监控模式:`node dist/monitor/index.js`(盯 `watchlist.json`,每轮新推自动采到一个批次目录)。

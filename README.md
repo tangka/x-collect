@@ -1,12 +1,13 @@
 # x-collect
 
-X 源采集通道:抓推文 → 翻译 → 下全部媒体(图+视频)→ 素材库一个文件夹。
+X 源采集通道:抓推文 → 翻译 → 下全部媒体(图+视频)→ 单条素材文件夹。
 
 ```
 node dist/collect/index.js "https://x.com/.../status/..."
 ```
 
-产物 `素材库/<date>_<handle>_<id>/`:`content.md`、`post.json`、`media/`(图+视频)。
+采集结果按天合并,再把单条素材写进去。
+产物在 `素材库/2026-06-09/<date>_<handle>_<id>/`:`content.md`、`post.json`、`media/`(图+视频)。
 下游 `x-cover`(读 post.json 出封面)、`x-video-subtitle`(media/video.mp4 出字幕)共用此文件夹。
 
 修复了旧 x-post-cover 的漏点:媒体下载、转推全文(retweeted_status)、长推(note_tweet)、引用推(quoted_status)。

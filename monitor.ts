@@ -17,6 +17,7 @@ const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/M
 // 订阅清单优先读 X_WATCHLIST(主项目持有),否则回退 skill 本地 watchlist.json
 const WATCHLIST_FILE = process.env.X_WATCHLIST || path.join(ROOT, "watchlist.json");
 const SEEN_FILE = path.join(ROOT, "data/seen.json");
+const LIBRARY = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
 
 interface WatchlistEntry {
   username: string;
@@ -37,6 +38,10 @@ function normalizeUsername(raw: string): string {
   const match = raw.match(/(?:https?:\/\/)?(?:x|twitter)\.com\/([A-Za-z0-9_]+)/);
   if (match) return match[1];
   return raw.replace(/^@/, "");
+}
+
+function sameUsername(a: string, b: string): boolean {
+  return normalizeUsername(a).toLowerCase() === normalizeUsername(b).toLowerCase();
 }
 
 function loadWatchlist(): Watchlist {
@@ -64,28 +69,63 @@ function saveSeen(seen: Record<string, string>): void {
   fs.writeFileSync(SEEN_FILE, JSON.stringify(seen, null, 2));
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function dayName(d = new Date()): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function createDayLibrary(): string {
+  const dir = path.join(LIBRARY, dayName());
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function tweetFromResult(result: any, username: string): Tweet | null {
+  if (!result) return null;
+  const tweet = result.__typename === "TweetWithVisibilityResults" ? result.tweet : result;
+  const id: string = tweet?.rest_id ?? tweet?.legacy?.id_str;
+  const screenName: string =
+    tweet?.core?.user_results?.result?.core?.screen_name ??
+    tweet?.core?.user_results?.result?.legacy?.screen_name ??
+    "";
+  if (!id || (screenName && !sameUsername(screenName, username))) return null;
+  return { id, url: `https://x.com/${screenName || username}/status/${id}` };
+}
+
+// X timeline entries are not stable: ordinary tweets usually sit at
+// entry.content.itemContent.tweet_results, while media/module entries can be
+// nested deeper. Walk each entry recursively, then filter back to the watched
+// account so quoted tweets from other authors do not get pulled as top-level
+// work.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function collectTweetsFromNode(node: any, username: string, tweets: Tweet[], seenIds: Set<string>): void {
+  if (!node || typeof node !== "object") return;
+
+  const tweet = tweetFromResult(node.tweet_results?.result, username);
+  if (tweet && !seenIds.has(tweet.id)) {
+    seenIds.add(tweet.id);
+    tweets.push(tweet);
+  }
+
+  for (const value of Object.values(node)) {
+    collectTweetsFromNode(value, username, tweets, seenIds);
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function extractTweets(json: any, username: string): Tweet[] {
   const tweets: Tweet[] = [];
+  const seenIds = new Set<string>();
   // X uses both timeline_v2 and timeline depending on endpoint variant
   const tl = json?.data?.user?.result;
   const instructions: unknown[] =
     (tl?.timeline_v2?.timeline ?? tl?.timeline?.timeline)?.instructions ?? [];
 
-  for (const inst of instructions) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const entries: any[] = (inst as any).entries ?? [];
-    for (const entry of entries) {
-      const result = entry?.content?.itemContent?.tweet_results?.result;
-      if (!result) continue;
-      // unwrap TweetWithVisibilityResults
-      const tweet = result.__typename === "TweetWithVisibilityResults" ? result.tweet : result;
-      const id: string = tweet?.rest_id ?? tweet?.legacy?.id_str;
-      const screenName: string =
-        tweet?.core?.user_results?.result?.core?.screen_name ?? username;
-      if (id) tweets.push({ id, url: `https://x.com/${screenName}/status/${id}` });
-    }
-  }
+  for (const inst of instructions) collectTweetsFromNode(inst, username, tweets, seenIds);
   return tweets;
 }
 
@@ -142,12 +182,12 @@ async function fetchTimeline(
   return { tweets, navFailed };
 }
 
-function processUrl(url: string): Promise<void> {
+function processUrl(url: string, library: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn("node", [path.join(ROOT, "dist/collect/index.js"), url], {
       cwd: ROOT,
       stdio: "inherit",
-      env: process.env,
+      env: { ...process.env, LIBRARY: library },
     });
     child.on("close", code =>
       code === 0 ? resolve() : reject(new Error(`exit ${code}`))
@@ -162,10 +202,10 @@ const THROTTLE_MS = 4000;                        // pause between tweets to ease
 // x.com intermittently drops connections (ERR_CONNECTION_CLOSED / nav timeout),
 // especially under the burst of requests this monitor generates. Retry with
 // backoff so a transient failure doesn't permanently drop a tweet.
-async function processWithRetry(url: string): Promise<boolean> {
+async function processWithRetry(url: string, library: string): Promise<boolean> {
   for (let attempt = 0; attempt <= PROCESS_RETRIES; attempt++) {
     try {
-      await processUrl(url);
+      await processUrl(url, library);
       return true;
     } catch (e) {
       if (attempt < PROCESS_RETRIES) {
@@ -270,6 +310,11 @@ async function main() {
   // Persist init / first-time marks before the slow processing phase.
   saveSeen(seen);
 
+  const dayLibrary = work.length > 0 ? createDayLibrary() : "";
+  if (dayLibrary) {
+    console.log(`\nDay library: ${dayLibrary}`);
+  }
+
   for (const w of work) {
     // Advance the watermark only across a leading run of successes. As soon as a
     // tweet fails, freeze it so that tweet (and any newer ones) are re-fetched next
@@ -278,7 +323,7 @@ async function main() {
     let blocked = false;
     for (const tweet of w.fresh) {
       console.log(`\nProcessing ${tweet.url}`);
-      const ok = await processWithRetry(tweet.url);
+      const ok = await processWithRetry(tweet.url, dayLibrary);
       if (ok) {
         if (!blocked) watermark = tweet.id;
       } else {
