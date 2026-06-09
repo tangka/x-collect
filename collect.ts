@@ -3,6 +3,7 @@ import { execSync, spawnSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as https from "https";
+import * as os from "os";
 import * as path from "path";
 import puppeteer, { CookieParam } from "puppeteer-core";
 import { MediaItem, PostData, QuotedPost } from "./types";
@@ -133,7 +134,7 @@ async function translate(paragraphs: string[]): Promise<string[]> {
     const req = https.request(
       { hostname: "api.deepseek.com", path: "/chat/completions", method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` } },
-      res => { let d = ""; res.on("data", (c: Buffer) => { d += c; }); res.on("end", () => resolve(d)); });
+      res => { const chunks: Buffer[] = []; res.on("data", (c: Buffer) => { chunks.push(c); }); res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8"))); });
     req.on("error", reject); req.write(body); req.end();
   });
   const text: string = JSON.parse(raw).choices?.[0]?.message?.content ?? "";
@@ -218,7 +219,8 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
   }
 
   const post: PostData = {
-    tweet_id: tweetId,
+    // 转推用原推的 rest_id(而非 URL 里的转推 id),让转推与原推落到同一文件夹去重;非转推时 src 即本推,二者一致
+    tweet_id: src.rest_id ?? node.rest_id ?? tweetId,
     url,
     created_at: legacy.created_at ?? "",
     author: { name: user.name ?? "", handle: "@" + (user.screen_name ?? ""), avatar: "media/avatar.jpg" },
@@ -280,6 +282,36 @@ ${post.quoted ? `\n## 引用推 ${post.quoted.author}\n\n${post.quoted.text_en.j
 
 // ---------- 主流程 ----------
 
+// 采完一条后自动渲染封面(x-cover):谁采集谁出封面,自动监控与手动 /x-collect 都覆盖。
+// 失败仅告警,不影响采集结果(monitor 靠 exit code 判定成功)。x-cover 路径走 env 或惯例位置,禁硬编码绝对路径。
+function findCoverEntry(): string | null {
+  const candidates = [
+    process.env.X_COVER_DIR,
+    path.join(os.homedir(), ".claude/skills/x-cover"),
+    path.join(os.homedir(), "Code/scripts/x-cover"),
+  ].filter((c): c is string => Boolean(c));
+  for (const dir of candidates) {
+    const entry = path.join(dir, "dist/index.js");
+    if (fs.existsSync(entry)) return entry;
+  }
+  return null;
+}
+
+function renderCover(folder: string): void {
+  const entry = findCoverEntry();
+  if (!entry) {
+    console.warn("   未找到 x-cover(可设 X_COVER_DIR 指向其目录),跳过封面");
+    return;
+  }
+  console.log("生成封面...");
+  const r = spawnSync("node", [entry, folder], { stdio: "inherit", env: process.env });
+  if (r.status === 0 && fs.existsSync(path.join(folder, "cover.png"))) {
+    console.log("   cover.png ✅");
+  } else {
+    console.warn("   封面生成失败(跳过,不影响采集)");
+  }
+}
+
 export async function collect(url: string): Promise<string> {
   const tweetId = url.match(/status\/(\d+)/)?.[1];
   if (!tweetId) throw new Error("URL 里没有 status/<id>");
@@ -322,6 +354,8 @@ export async function collect(url: string): Promise<string> {
 
   console.log(`\n✅ 采集完成:${folder}`);
   console.log(`   content.md / post.json / media/(图 ${post.media.filter(m => m.type === "photo").length}${hasVideo ? " + 视频" : ""})`);
+
+  renderCover(folder);
   return folder;
 }
 
