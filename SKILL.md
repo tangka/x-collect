@@ -34,4 +34,4 @@ cd "$SKILL_DIR"
 node dist/collect/index.js $ARGUMENTS
 ```
 
-报告落地的文件夹路径与采到的媒体数。监控模式:`node dist/monitor/index.js`(盯 `watchlist.json`,每轮新推自动采到一个批次目录)。
+报告落地的文件夹路径与采到的媒体数。监控模式:`node dist/monitor/index.js`(盯 `watchlist.json`,新推自动采到当天目录;默认保留最近 7 天日目录,更早归 `_older/`)。

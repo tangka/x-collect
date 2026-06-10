@@ -18,6 +18,7 @@ const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/M
 const WATCHLIST_FILE = process.env.X_WATCHLIST || path.join(ROOT, "watchlist.json");
 const SEEN_FILE = path.join(ROOT, "data/seen.json");
 const LIBRARY = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
+const KEEP_RECENT_DAYS = Number(process.env.X_COLLECT_KEEP_RECENT_DAYS ?? "7");
 
 interface WatchlistEntry {
   username: string;
@@ -81,6 +82,39 @@ function createDayLibrary(): string {
   const dir = path.join(LIBRARY, dayName());
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+function cutoffDay(d = new Date()): string {
+  const cutoff = new Date(d);
+  cutoff.setHours(0, 0, 0, 0);
+  cutoff.setDate(cutoff.getDate() - Math.max(KEEP_RECENT_DAYS - 1, 0));
+  return dayName(cutoff);
+}
+
+function archiveOldDayLibraries(): void {
+  if (!fs.existsSync(LIBRARY)) return;
+  const cutoff = cutoffDay();
+  const olderDir = path.join(LIBRARY, "_older");
+  let moved = 0;
+
+  for (const entry of fs.readdirSync(LIBRARY, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(entry.name) || entry.name >= cutoff) continue;
+    const dayDir = path.join(LIBRARY, entry.name);
+    fs.mkdirSync(olderDir, { recursive: true });
+    for (const child of fs.readdirSync(dayDir)) {
+      const src = path.join(dayDir, child);
+      const dest = path.join(olderDir, child);
+      if (fs.existsSync(dest)) {
+        console.warn(`  archive skip existing: ${dest}`);
+        continue;
+      }
+      fs.renameSync(src, dest);
+      moved += 1;
+    }
+    if (fs.readdirSync(dayDir).length === 0) fs.rmdirSync(dayDir);
+  }
+
+  if (moved > 0) console.log(`Archived ${moved} old material folder(s) before ${cutoff} into _older`);
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -223,6 +257,8 @@ async function processWithRetry(url: string, library: string): Promise<boolean> 
 async function main() {
   // --init: mark all current tweets as seen without processing them
   const initMode = process.argv.includes("--init");
+
+  archiveOldDayLibraries();
 
   const watchlist = loadWatchlist();
   const seen = loadSeen();
