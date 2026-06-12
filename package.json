@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "X 源采集通道:抓推 → 翻译 → 下媒体 → 素材库/<date>_<handle>_<id>/{content.md, post.json, media/}",
   "type": "commonjs",
+  "packageManager": "pnpm@10.33.0",
   "scripts": {
     "collect": "node dist/collect/index.js",
     "monitor": "node dist/monitor/index.js",
@@ -10,6 +11,11 @@
     "build": "ncc build collect.ts -o dist/collect --quiet && ncc build monitor.ts -o dist/monitor --quiet && ncc build export-cookies.ts -o dist/export-cookies --quiet"
   },
   "license": "ISC",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "better-sqlite3"
+    ]
+  },
   "dependencies": {
     "better-sqlite3": "^12.10.0",
     "dotenv": "^17.4.2",
