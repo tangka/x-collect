@@ -387,7 +387,10 @@ export async function collect(url: string): Promise<string> {
   return folder;
 }
 
-if (require.main === module) {
+// 注意:不用 `require.main === module`——collect.ts 既被 monitor import、又经 ncc 单独打包成
+// dist/collect/index.js;ncc 打包后该守卫会失稳(入口模块判断不准 → 整包静默空转、exit 0
+// 不采集,monitor 却当成功推进水位 → 丢素材)。改判「被执行的脚本是不是 collect 入口」,稳。
+if (/collect[/\\]index/.test(process.argv[1] ?? "")) {
   const url = process.argv[2];
   if (!url || !/x\.com|twitter\.com/.test(url)) {
     console.error("用法: node collect.js <x.com 推文 URL>");
