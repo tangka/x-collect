@@ -16,7 +16,8 @@ const ROOT = findRoot(__dirname);
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 // 订阅清单优先读 X_WATCHLIST(主项目持有),否则回退 skill 本地 watchlist.json
 const WATCHLIST_FILE = process.env.X_WATCHLIST || path.join(ROOT, "watchlist.json");
-const SEEN_FILE = path.join(ROOT, "data/seen.json");
+// 主项目多账号运行时会传 X_SEEN_FILE,避免两个账号或旧独立 monitor 共用水位。
+const SEEN_FILE = process.env.X_SEEN_FILE || path.join(ROOT, "data/seen.json");
 const LIBRARY = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
 const KEEP_RECENT_DAYS = Number(process.env.X_COLLECT_KEEP_RECENT_DAYS ?? "7");
 
