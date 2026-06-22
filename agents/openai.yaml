@@ -1,0 +1,7 @@
+interface:
+  display_name: "X Collect"
+  short_description: "Collect X (Twitter) posts/videos into a material library"
+  default_prompt: "/x-collect <X post URL>"
+
+policy:
+  allow_implicit_invocation: true
