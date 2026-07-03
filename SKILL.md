@@ -10,6 +10,10 @@ X 源采集通道:抓推文 → 翻译 → 下载**全部媒体(图+视频)** �
 
 下游:`x-cover` 读 `post.json` 出封面;`x-video-subtitle` 拿 `media/video.mp4` 出中英字幕。三者共用同一文件夹。
 
+## 可选上游: TweetClaw/Xquik
+
+如已用 TweetClaw 或 Xquik 监控公开推文、搜索结果或活动结果,先在那里筛选 URL,人工确认后再把链接作为 `$ARGUMENTS` 交给本 skill。保留字段限于 `url`、`reason`、`source`、`checkedAt`;不要保存 Cookie、代理、翻译 key 或其他凭据。
+
 ## Step 1 — bootstrap check
 
 ```bash

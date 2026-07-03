@@ -12,6 +12,19 @@ node dist/collect/index.js "https://x.com/.../status/..."
 
 修复了旧 x-post-cover 的漏点:媒体下载、转推全文(retweeted_status)、长推(note_tweet)、引用推(quoted_status)。
 
+## 可选: 用 TweetClaw 做选题入口
+
+如果你已经用 TweetClaw 或 Xquik 跟踪公开账号、搜索推文、整理活动结果,可以先在那边筛出候选 X 链接,再把确认后的链接交给 `x-collect`。这样 `x-collect` 仍然只负责落地 `content.md`、`post.json` 和 `media/`,上游只承担发现和人工审核。
+
+建议传递的轻量字段:
+
+- `url`:X/Twitter 推文链接。
+- `reason`:为什么值得采集,比如热度、关键词或人工备注。
+- `source`:可选来源名,例如 TweetClaw export。
+- `checkedAt`:人工确认时间。
+
+不要把账号 Cookie、代理、翻译 key 或其他凭据写进队列文件。需要采集私有内容时,仍按本项目的 Chrome 登录态说明在本机运行。
+
 ## 装
 - `.env`:`DEEPSEEK_API_KEY`(复用同一 key)、可选 `LIBRARY`。
 - `npm install && npm run build`(ncc 打包到 dist/{collect,monitor,export-cookies}/)。
