@@ -22,6 +22,7 @@ export interface PostData {
   text_zh: string[];     // 译文,逐段与 text_en 对齐
   metrics: { views: number; reply: number; retweet: number; like: number };
   is_retweet: boolean;   // 是否原生转推(内容已解包成原推)
+  is_reply: boolean;     // 是否回复其他帖子
   quoted: QuotedPost | null;
   media: MediaItem[];
   target_lang: string;

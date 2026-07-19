@@ -286,6 +286,7 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
       like: legacy.favorite_count ?? 0,
     },
     is_retweet: isRetweet,
+    is_reply: Boolean(legacy.in_reply_to_status_id_str),
     quoted,
     media,
     target_lang: TARGET_LANG,
