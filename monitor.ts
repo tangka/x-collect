@@ -161,6 +161,25 @@ function extractTweets(json: any, username: string): Tweet[] {
     (tl?.timeline_v2?.timeline ?? tl?.timeline?.timeline)?.instructions ?? [];
 
   for (const inst of instructions) collectTweetsFromNode(inst, username, tweets, seenIds);
+
+  // The profile timeline response has changed shape several times. Keep the
+  // known-path fast path above, then scan the complete response as a fallback
+  // so a schema move cannot silently turn a populated timeline into 0 tweets.
+  collectTweetsFromNode(json?.data?.user?.result ?? json, username, tweets, seenIds);
+  return tweets;
+}
+
+function tweetsFromStatusLinks(hrefs: string[], username: string): Tweet[] {
+  const tweets: Tweet[] = [];
+  const seenIds = new Set<string>();
+
+  for (const href of hrefs) {
+    const match = href.match(/(?:https?:\/\/(?:x|twitter)\.com)?\/([^/?#]+)\/status\/(\d+)/i);
+    if (!match || !sameUsername(match[1], username) || seenIds.has(match[2])) continue;
+    seenIds.add(match[2]);
+    tweets.push({ id: match[2], url: `https://x.com/${username}/status/${match[2]}` });
+  }
+
   return tweets;
 }
 
@@ -168,18 +187,56 @@ async function fetchTimeline(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   page: any,
   username: string
-): Promise<{ tweets: Tweet[]; navFailed: boolean }> {
+): Promise<{
+  tweets: Tweet[];
+  navFailed: boolean;
+  timelineResponses: number;
+  responseParseFailures: number;
+  statusLinks: number;
+  searchAttempted: boolean;
+  finalUrl: string;
+  pageTitle: string;
+}> {
   const tweets: Tweet[] = [];
+  const seenIds = new Set<string>();
+  const responseTasks = new Set<Promise<void>>();
   let navFailed = false;
+  let timelineResponses = 0;
+  let responseParseFailures = 0;
+  let statusLinks = 0;
+  let searchAttempted = false;
+
+  const addTweets = (items: Tweet[]) => {
+    for (const tweet of items) {
+      if (seenIds.has(tweet.id)) continue;
+      seenIds.add(tweet.id);
+      tweets.push(tweet);
+    }
+  };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const handler = async (response: any) => {
+  const handler = (response: any) => {
     const url: string = response.url();
-    if (!url.includes("UserTweets") && !url.includes("UserTweetsAndReplies")) return;
-    try {
-      const json = await response.json();
-      tweets.push(...extractTweets(json, username));
-    } catch { /* ignore */ }
+    const isTimelineResponse =
+      /UserTweets|SearchTimeline|SearchAdaptive/i.test(url) ||
+      (/\/search\//i.test(url) && /(?:x|twitter)\.com\/i\/api\//i.test(url));
+    if (!isTimelineResponse) return;
+    timelineResponses += 1;
+    const task = (async () => {
+      try {
+        const json = await Promise.race([
+          response.json(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("timeline response timeout")), 10000)
+          ),
+        ]);
+        addTweets(extractTweets(json, username));
+      } catch {
+        responseParseFailures += 1;
+      }
+    })();
+    responseTasks.add(task);
+    void task.finally(() => responseTasks.delete(task));
   };
 
   page.on("response", handler);
@@ -202,6 +259,7 @@ async function fetchTimeline(
       const text: string = await tab.evaluate((el: any) => el.textContent ?? "");
       if (/latest|最新/i.test(text)) {
         tweets.length = 0; // discard top-tweets already captured
+        seenIds.clear();
         await tab.click();
         await new Promise(r => setTimeout(r, 2000));
         break;
@@ -212,9 +270,69 @@ async function fetchTimeline(
   for (let i = 0; i < 20 && tweets.length === 0; i++) {
     await new Promise(r => setTimeout(r, 500));
   }
-  page.off("response", handler);
 
-  return { tweets, navFailed };
+  if (responseTasks.size > 0) {
+    await Promise.allSettled([...responseTasks]);
+  }
+
+  const collectRenderedStatusLinks = async () => {
+    try {
+      const hrefs: string[] = await page.$$eval(
+        'a[href*="/status/"]',
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (anchors: any[]) => anchors.map(anchor => String(anchor.href ?? anchor.getAttribute?.("href") ?? ""))
+      );
+      statusLinks += hrefs.length;
+      addTweets(tweetsFromStatusLinks(hrefs, username));
+    } catch { /* handled as an explicit timeline failure by the caller */ }
+  };
+
+  // If X changed the API response shape again, use status links already
+  // rendered in the profile page before making another request.
+  if (tweets.length === 0) {
+    await collectRenderedStatusLinks();
+  }
+
+  // Some X sessions currently render a blank profile timeline while live
+  // search still works. Reuse the same authenticated page and collect only
+  // links whose author matches the watched account.
+  if (tweets.length === 0) {
+    searchAttempted = true;
+    const query = encodeURIComponent(`from:${username}`);
+    try {
+      await page.goto(`https://x.com/search?q=${query}&src=typed_query&f=live`, {
+        waitUntil: "domcontentloaded",
+        timeout: 60000,
+      });
+    } catch (e) {
+      console.error(`  search fallback warning for @${username}: ${e}`);
+    }
+
+    for (let i = 0; i < 20 && tweets.length === 0; i++) {
+      await new Promise(r => setTimeout(r, 500));
+    }
+    if (responseTasks.size > 0) {
+      await Promise.allSettled([...responseTasks]);
+    }
+    if (tweets.length === 0) {
+      await collectRenderedStatusLinks();
+    }
+  }
+
+  page.off("response", handler);
+  let pageTitle = "";
+  try { pageTitle = await page.title(); } catch { /* diagnostic only */ }
+
+  return {
+    tweets,
+    navFailed,
+    timelineResponses,
+    responseParseFailures,
+    statusLinks,
+    searchAttempted,
+    finalUrl: page.url(),
+    pageTitle,
+  };
 }
 
 function processUrl(url: string, library: string): Promise<void> {
@@ -278,6 +396,7 @@ async function main() {
   const work: AccountWork[] = [];
   let checked = 0;       // accounts whose timeline we attempted
   let navFailures = 0;   // of those, how many failed to even load (DNS/network)
+  let timelineFailures = 0; // loaded, but no tweet could be parsed from response or DOM
 
   try {
     const page = await browser.newPage();
@@ -297,6 +416,22 @@ async function main() {
         tweets = res.tweets;
         checked++;
         if (res.navFailed) navFailures++;
+
+        if (tweets.length === 0) {
+          timelineFailures++;
+          console.error(
+            `  timeline parse failed for @${username} ` +
+            `(responses=${res.timelineResponses}, responseErrors=${res.responseParseFailures}, ` +
+            `statusLinks=${res.statusLinks}, search=${res.searchAttempted ? "yes" : "no"}, ` +
+            `url=${res.finalUrl}, title=${JSON.stringify(res.pageTitle)}); watermark preserved`
+          );
+          continue;
+        }
+        console.log(
+          `  timeline: parsed ${tweets.length} tweet(s) ` +
+          `(responses=${res.timelineResponses}, statusLinks=${res.statusLinks}, ` +
+          `search=${res.searchAttempted ? "yes" : "no"})`
+        );
       } catch (e) {
         // One account's timeline failing must not abort the whole run — leave its
         // watermark untouched and move on; it'll be retried next cycle.
@@ -371,6 +506,14 @@ async function main() {
     }
     seen[w.username] = watermark;
     saveSeen(seen);
+  }
+
+  if (timelineFailures > 0) {
+    console.error(
+      `\n!!! TIMELINE PARSE FAILURE: ${timelineFailures} account(s) returned 0 parsed tweets; ` +
+      `their watermarks were preserved and this run will exit non-zero.`
+    );
+    process.exitCode = 1;
   }
 
   console.log("\nDone.");
