@@ -173,25 +173,34 @@ function tweetText(tw: any): string {
 
 async function translate(paragraphs: string[]): Promise<string[]> {
   const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey || paragraphs.length === 0) return [];
+  if (paragraphs.length === 0) return [];
+  if (!apiKey) throw new Error("DEEPSEEK_API_KEY 未配置");
   const input = paragraphs.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
   const body = JSON.stringify({
-    model: "deepseek-chat",
+    model: process.env.DEEPSEEK_MODEL || "deepseek-v4-flash",
     max_tokens: 2048,
     messages: [{
       role: "user",
       content: `Translate the following tweet paragraphs into ${TARGET_LANG_NAME}. Keep paragraph numbers. Leave technical terms (Codex, ChatGPT, token, etc.) in English. Output only the translation, no explanations.\n\n${input}`,
     }],
   });
-  const raw = await new Promise<string>((resolve, reject) => {
+  const response = await new Promise<{ status: number; raw: string }>((resolve, reject) => {
     const req = https.request(
       { hostname: "api.deepseek.com", path: "/chat/completions", method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` } },
-      res => { const chunks: Buffer[] = []; res.on("data", (c: Buffer) => { chunks.push(c); }); res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8"))); });
+      res => { const chunks: Buffer[] = []; res.on("data", (c: Buffer) => { chunks.push(c); }); res.on("end", () => resolve({ status: res.statusCode || 0, raw: Buffer.concat(chunks).toString("utf8") })); });
     req.on("error", reject); req.write(body); req.end();
   });
-  const text: string = JSON.parse(raw).choices?.[0]?.message?.content ?? "";
-  return text.split(/(?=\[\d+\])/).map(s => s.replace(/^\[\d+\]\s*/, "").trim()).filter(Boolean);
+  const payload = JSON.parse(response.raw);
+  if (response.status >= 400 || payload.error) {
+    throw new Error(`翻译 API 失败 (${response.status}): ${payload.error?.message || "未知错误"}`);
+  }
+  const text: string = payload.choices?.[0]?.message?.content ?? "";
+  const translated = text.split(/(?=\[\d+\])/).map(s => s.replace(/^\[\d+\]\s*/, "").trim()).filter(Boolean);
+  if (translated.length !== paragraphs.length) {
+    throw new Error(`翻译段数不匹配: ${translated.length}/${paragraphs.length}`);
+  }
+  return translated;
 }
 
 // ---------- 抓取 ----------
