@@ -24,6 +24,7 @@ const KEEP_RECENT_DAYS = Number(process.env.X_COLLECT_KEEP_RECENT_DAYS ?? "7");
 interface WatchlistEntry {
   username: string;
   note?: string;
+  includeReplies?: boolean;
 }
 
 interface Watchlist {
@@ -186,7 +187,8 @@ function tweetsFromStatusLinks(hrefs: string[], username: string): Tweet[] {
 async function fetchTimeline(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   page: any,
-  username: string
+  username: string,
+  includeReplies = false
 ): Promise<{
   tweets: Tweet[];
   navFailed: boolean;
@@ -245,7 +247,8 @@ async function fetchTimeline(
   // UserTweets payload regardless, and the wait loop below gives it time to arrive.
   // A goto timeout must not abort: we may already have the data we need.
   try {
-    await page.goto(`https://x.com/${username}`, { waitUntil: "domcontentloaded", timeout: 60000 });
+    const timelinePath = includeReplies ? `${username}/with_replies` : username;
+    await page.goto(`https://x.com/${timelinePath}`, { waitUntil: "domcontentloaded", timeout: 60000 });
   } catch (e) {
     navFailed = true;
     console.error(`  goto warning for @${username}: ${e}`);
@@ -406,13 +409,13 @@ async function main() {
     }
 
     for (const account of watchlist.accounts) {
-      const { username } = account;
-      console.log(`\nChecking @${username}...`);
+      const { username, includeReplies = false } = account;
+      console.log(`\nChecking @${username}${includeReplies ? " (posts + replies)" : ""}...`);
       const lastSeen = seen[username] ?? "0";
 
       let tweets: Tweet[];
       try {
-        const res = await fetchTimeline(page, username);
+        const res = await fetchTimeline(page, username, includeReplies);
         tweets = res.tweets;
         checked++;
         if (res.navFailed) navFailures++;
