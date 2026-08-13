@@ -4,9 +4,9 @@ description: Collect material from an X (Twitter) post — scrape text, translat
 user-invocable: true
 ---
 
-X 源采集通道:抓推文 → 翻译 → 下载**全部媒体(图+视频)** → 写入单条素材文件夹。
+X 源采集通道:抓推文 / X Article → 翻译 → 下载**全部媒体(图+视频,含 Article 封面图与正文内嵌图)** → 写入单条素材文件夹。
 手动采集和 monitor 自动采集都按天合并,产物在 `素材库/<YYYY-MM-DD>/<date>_<handle>_<id>/`。
-单条素材内含:`content.md`(文字+译文)、`post.json`(结构化:作者/文本/指标/媒体/转推/引用)、`media/`(图片 + 视频)。
+单条素材内含:`content.md`(文字+译文;Article 图片会插回正文位置)、`post.json`(结构化:作者/文本/指标/媒体/转推/引用)、`media/`(图片 + 视频)。
 
 下游:`x-cover` 读 `post.json` 出封面;`x-video-subtitle` 拿 `media/video.mp4` 出中英字幕。三者共用同一文件夹。
 

@@ -24,6 +24,14 @@ const COOKIES_DB =
   process.env.COOKIES_DB ?? path.join(process.env.HOME!, "Library/Application Support/Google/Chrome/Default/Cookies");
 const LIBRARY_ROOT = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
 const TARGET_LANG = process.env.TARGET_LANG ?? "zh";
+const DEFAULT_MAX_VIDEO_BYTES = 200 * 1024 * 1024;
+const MAX_VIDEO_BYTES = (() => {
+  const raw = process.env.X_COLLECT_MAX_VIDEO_BYTES ?? process.env.X_COLLECT_MAX_VIDEO_MB;
+  if (!raw) return DEFAULT_MAX_VIDEO_BYTES;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MAX_VIDEO_BYTES;
+  return raw === process.env.X_COLLECT_MAX_VIDEO_MB ? Math.floor(n * 1024 * 1024) : Math.floor(n);
+})();
 const LANG_NAMES: Record<string, string> = {
   zh: "Chinese", ja: "Japanese", ko: "Korean", fr: "French",
   de: "German", es: "Spanish", pt: "Portuguese", ru: "Russian", ar: "Arabic",
@@ -101,6 +109,63 @@ function ytdlpProxyArgs(): string[] {
   return proxy ? ["--proxy", proxy] : [];
 }
 
+function formatBytes(bytes: number): string {
+  return `${Math.round(bytes / 1024 / 1024)}MB`;
+}
+
+function cleanupVideoFiles(folder: string): void {
+  const mediaDir = path.join(folder, "media");
+  if (!fs.existsSync(mediaDir)) return;
+  for (const name of fs.readdirSync(mediaDir)) {
+    if (/^video\..*\.(mp4|webm|mkv|mov|part|ytdl)$/.test(name) || /^video\./.test(name)) {
+      try { fs.rmSync(path.join(mediaDir, name), { force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function estimateVideoBytes(info: any): number | null {
+  const formats: any[] = Array.isArray(info?.formats) ? info.formats : [];
+  const duration = typeof info?.duration === "number" && Number.isFinite(info.duration) ? info.duration : null;
+  const videoFormats = formats.filter(f => f?.vcodec && f.vcodec !== "none");
+  if (videoFormats.length === 0) return null;
+
+  const direct = videoFormats
+    .map(f => Number(f.filesize ?? f.filesize_approx ?? 0))
+    .filter(n => Number.isFinite(n) && n > 0);
+  if (direct.length > 0) return Math.max(...direct);
+
+  if (duration === null) return null;
+  const bestVideoTbr = Math.max(...videoFormats.map(f => Number(f.tbr ?? f.vbr ?? 0)).filter(n => Number.isFinite(n)));
+  const audioFormats = formats.filter(f => (!f.vcodec || f.vcodec === "none") && f?.acodec && f.acodec !== "none");
+  const bestAudioTbr = Math.max(0, ...audioFormats.map(f => Number(f.tbr ?? f.abr ?? 0)).filter(n => Number.isFinite(n)));
+  if (!Number.isFinite(bestVideoTbr) || bestVideoTbr <= 0) return null;
+  return Math.ceil((bestVideoTbr + bestAudioTbr) * 1000 / 8 * duration);
+}
+
+function shouldDownloadVideo(base: string[], cookieFile: string, url: string): boolean {
+  const r = spawnSync(base[0], [
+    ...base.slice(1),
+    "--cookies", cookieFile,
+    ...ytdlpProxyArgs(),
+    "--no-playlist", "--dump-single-json", "--skip-download", url,
+  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (r.status !== 0 || !r.stdout.trim()) {
+    console.warn("视频大小预检失败,改用 yt-dlp --max-filesize 兜底");
+    return true;
+  }
+  try {
+    const estimated = estimateVideoBytes(JSON.parse(r.stdout));
+    if (estimated !== null && estimated > MAX_VIDEO_BYTES) {
+      console.warn(`视频预计 ${formatBytes(estimated)},超过上限 ${formatBytes(MAX_VIDEO_BYTES)},跳过下载`);
+      return false;
+    }
+  } catch {
+    console.warn("视频大小预检解析失败,改用 yt-dlp --max-filesize 兜底");
+  }
+  return true;
+}
+
 function cookieExpires(cookie: CookieParam): number {
   return typeof cookie.expires === "number" && Number.isFinite(cookie.expires) && cookie.expires > 0
     ? Math.floor(cookie.expires)
@@ -171,6 +236,158 @@ function tweetText(tw: any): string {
   return tw?.note_tweet?.note_tweet_results?.result?.text ?? tw?.legacy?.full_text ?? "";
 }
 
+interface RawMediaDownload {
+  url: string;
+  file: string;
+  avatar?: boolean;
+}
+
+interface ArticleExtracted {
+  text_en: string[];
+  content_md: string[];
+  cover_text_zh: string[];
+  media: MediaItem[];
+  rawMediaUrls: RawMediaDownload[];
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function articleResult(tw: any): any {
+  return tw?.article?.article_results?.result ?? null;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function draftEntity(entityMap: any, key: number | string): any {
+  if (!entityMap) return null;
+  if (Array.isArray(entityMap)) {
+    const item = entityMap.find((e: any) => String(e?.key) === String(key));
+    return item?.value ?? item ?? null;
+  }
+  return entityMap[String(key)]?.value ?? entityMap[String(key)] ?? entityMap[key] ?? null;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function firstEntity(block: any, entityMap: any): any {
+  const key = block?.entityRanges?.[0]?.key;
+  return key === undefined ? null : draftEntity(entityMap, key);
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mediaIdsFromEntity(entity: any): string[] {
+  const data = entity?.data ?? {};
+  const items = Array.isArray(data.mediaItems) ? data.mediaItems : [];
+  const ids: string[] = items
+    .map((item: any) => item?.mediaId ?? item?.media_id ?? item?.mediaKey ?? item?.media_key)
+    .filter(Boolean)
+    .map(String);
+  const direct = data.mediaId ?? data.media_id ?? data.mediaKey ?? data.media_key ?? data.id;
+  if (direct) ids.push(String(direct));
+  return [...new Set(ids)];
+}
+
+function articleImageFile(idx: number): string {
+  return `media/article${idx}.jpg`;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function articleMediaMap(article: any): Map<string, string> {
+  const map = new Map<string, string>();
+  const entries = [article?.cover_media, ...(article?.media_entities ?? [])];
+  for (const item of entries) {
+    const url = item?.media_info?.original_img_url;
+    if (!url) continue;
+    for (const key of [item.media_id, item.media_key, item.id]) {
+      if (key) map.set(String(key), url);
+    }
+  }
+  return map;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extractArticle(article: any): ArticleExtracted | null {
+  if (!article) return null;
+
+  const text_en: string[] = [];
+  const content_md: string[] = [];
+  const cover_text_zh: string[] = [];
+  const media: MediaItem[] = [];
+  const rawMediaUrls: RawMediaDownload[] = [];
+  const mediaById = articleMediaMap(article);
+  const fileByMediaId = new Map<string, string>();
+  let articleImageIdx = 0;
+
+  const title = String(article.title ?? "").trim();
+  if (title) {
+    text_en.push(title);
+    content_md.push(`### ${title}`);
+    cover_text_zh.push(title);
+  }
+
+  const coverUrl = article.cover_media?.media_info?.original_img_url;
+  if (coverUrl) {
+    const file = "media/article-cover.jpg";
+    media.push({ type: "article_cover", file, source_url: coverUrl });
+    rawMediaUrls.push({ url: coverUrl, file });
+    content_md.push(`![article_cover](${file})`);
+  }
+
+  const entityMap = article.content_state?.entityMap;
+  const blocks: any[] = Array.isArray(article.content_state?.blocks) ? article.content_state.blocks : [];
+  const pushArticleImage = (mediaId: string, url: string): string => {
+    const existing = fileByMediaId.get(mediaId);
+    if (existing) return existing;
+    const file = articleImageFile(++articleImageIdx);
+    fileByMediaId.set(mediaId, file);
+    media.push({ type: "article_image", file, source_url: url });
+    rawMediaUrls.push({ url, file });
+    return file;
+  };
+
+  for (const block of blocks) {
+    const type = String(block?.type ?? "");
+    const text = String(block?.text ?? "").trim();
+    if (type === "atomic") {
+      const entity = firstEntity(block, entityMap);
+      if (entity?.type === "MEDIA") {
+        for (const mediaId of mediaIdsFromEntity(entity)) {
+          const url = mediaById.get(mediaId) ?? mediaById.get(`3_${mediaId}`);
+          if (!url) continue;
+          const file = pushArticleImage(mediaId, url);
+          content_md.push(`![article_image-${articleImageIdx}](${file})`);
+        }
+      } else if (entity?.type === "MARKDOWN") {
+        const markdown = String(entity?.data?.markdown ?? "").trim();
+        if (markdown) content_md.push(markdown);
+      }
+      continue;
+    }
+    if (!text) continue;
+
+    text_en.push(text);
+    if (cover_text_zh.length < 5) cover_text_zh.push(text);
+
+    if (type === "header-one" || type === "header-two") {
+      content_md.push(`### ${text}`);
+    } else if (type === "unordered-list-item") {
+      content_md.push(`- ${text}`);
+    } else if (type === "ordered-list-item") {
+      content_md.push(`1. ${text}`);
+    } else {
+      content_md.push(text);
+    }
+  }
+
+  for (const item of article.media_entities ?? []) {
+    const mediaId = item?.media_id ? String(item.media_id) : "";
+    const url = item?.media_info?.original_img_url;
+    if (!mediaId || !url || fileByMediaId.has(mediaId)) continue;
+    const file = pushArticleImage(mediaId, url);
+    content_md.push(`![article_image-${articleImageIdx}](${file})`);
+  }
+
+  if (text_en.length === 0 && content_md.length === 0 && media.length === 0) return null;
+  return { text_en, content_md, cover_text_zh, media, rawMediaUrls };
+}
+
 async function translate(paragraphs: string[]): Promise<string[]> {
   const apiKey = process.env.DEEPSEEK_API_KEY;
   if (paragraphs.length === 0) return [];
@@ -231,7 +448,7 @@ async function fetchTweetJson(url: string): Promise<unknown> {
 interface Extracted {
   post: PostData;
   hasVideo: boolean;
-  rawMediaUrls: { url: string; idx: number }[]; // 待下的图
+  rawMediaUrls: RawMediaDownload[]; // 待下载的图
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -250,7 +467,8 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
     userResult?.avatar?.image_url ?? userResult?.legacy?.profile_image_url_https ?? "";
 
   const legacy = src.legacy ?? {};
-  const text_en = toParagraphs(tweetText(src));
+  const article = extractArticle(articleResult(src));
+  const text_en = article?.text_en ?? toParagraphs(tweetText(src));
 
   // 引用推
   const qResult = src.quoted_status_result?.result ?? node.quoted_status_result?.result;
@@ -265,7 +483,7 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const mediaArr: any[] = legacy.extended_entities?.media ?? legacy.entities?.media ?? [];
   const media: MediaItem[] = [];
-  const rawMediaUrls: { url: string; idx: number }[] = [];
+  const rawMediaUrls: RawMediaDownload[] = [];
   let hasVideo = false;
   let photoIdx = 0;
   for (const m of mediaArr) {
@@ -273,11 +491,16 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
       photoIdx += 1;
       const file = `media/photo${photoIdx}.jpg`;
       media.push({ type: "photo", file, source_url: m.media_url_https });
-      rawMediaUrls.push({ url: m.media_url_https, idx: photoIdx });
+      rawMediaUrls.push({ url: m.media_url_https, file });
     } else if (m.type === "video" || m.type === "animated_gif") {
       hasVideo = true;
       media.push({ type: m.type, file: "media/video.mp4" });
     }
+  }
+
+  if (article) {
+    media.push(...article.media);
+    rawMediaUrls.push(...article.rawMediaUrls);
   }
 
   const post: PostData = {
@@ -288,6 +511,9 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
     author: { name: user.name ?? "", handle: "@" + (user.screen_name ?? ""), avatar: "media/avatar.jpg" },
     text_en,
     text_zh: [],
+    content_md: article?.content_md,
+    cover_text_zh: article?.cover_text_zh,
+    source_lang: legacy.lang ?? "",
     metrics: {
       views: parseInt(src.views?.count ?? "0", 10) || 0,
       reply: legacy.reply_count ?? 0,
@@ -300,7 +526,7 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
     media,
     target_lang: TARGET_LANG,
   };
-  return { post, hasVideo, rawMediaUrls: [...rawMediaUrls, { url: avatarUrl, idx: -1 }] };
+  return { post, hasVideo, rawMediaUrls: [...rawMediaUrls, { url: avatarUrl, file: "media/avatar.jpg", avatar: true }] };
 }
 
 // ---------- 文件夹(按 _<id> 后缀复用,跨 skill 收敛)----------
@@ -349,6 +575,10 @@ function resolveFolder(post: PostData): string {
 
 function writeContentMd(post: PostData, folder: string): void {
   const labels = { time: "时间", views: "浏览", replies: "回复", retweets: "转发", likes: "点赞" };
+  const originalBody = (post.content_md?.length ? post.content_md : post.text_en).join("\n\n");
+  const translatedBody = post.text_zh.length
+    ? post.text_zh.join("\n\n")
+    : (isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en) && TARGET_LANG === "zh" ? "原文已是中文。" : "");
   const md = `# ${post.author.name} (${post.author.handle})${post.is_retweet ? "  · 转推" : ""}
 
 **${labels.time}：** ${post.created_at}
@@ -359,11 +589,11 @@ function writeContentMd(post: PostData, folder: string): void {
 
 ## 原文
 
-${post.text_en.join("\n\n")}
+${originalBody}
 
 ## 译文
 
-${post.text_zh.join("\n\n")}
+${translatedBody}
 ${post.quoted ? `\n## 引用推 ${post.quoted.author}\n\n${post.quoted.text_en.join("\n\n")}\n` : ""}${
     post.media.length ? `\n## 媒体\n\n${post.media.map(m => `- ${m.type}: ${m.file}`).join("\n")}\n` : ""
   }`;
@@ -402,6 +632,18 @@ function renderCover(folder: string): void {
   }
 }
 
+function isSameTargetLang(sourceLang: string | undefined, targetLang: string, paragraphs: string[]): boolean {
+  const source = (sourceLang ?? "").toLowerCase();
+  const target = targetLang.toLowerCase();
+  if (source && (source === target || source.startsWith(`${target}-`))) return true;
+  if (target === "zh" && ["zh", "zh-cn", "zh-hans", "zh-hant", "zho", "chi"].includes(source)) return true;
+  if (target !== "zh") return false;
+
+  const sample = paragraphs.slice(0, 8).join("");
+  const hanCount = (sample.match(/[\u3400-\u9fff]/g) ?? []).length;
+  return hanCount >= 20;
+}
+
 export async function collect(url: string): Promise<string> {
   const tweetId = url.match(/status\/(\d+)/)?.[1];
   if (!tweetId) throw new Error("URL 里没有 status/<id>");
@@ -410,18 +652,17 @@ export async function collect(url: string): Promise<string> {
   const json = await fetchTweetJson(url);
   const { post, hasVideo, rawMediaUrls } = extract(json, tweetId, url);
 
-  console.log(`翻译 ${post.text_en.length} 段...`);
-  post.text_zh = await translate(post.text_en);
+  const shouldTranslate = post.text_en.length > 0 && !isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en);
+  console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);
+  post.text_zh = shouldTranslate ? await translate(post.text_en) : [];
 
   const folder = resolveFolder(post);
 
   // 下图片 + 头像
-  for (const { url: u, idx } of rawMediaUrls) {
+  for (const { url: u, file, avatar } of rawMediaUrls) {
     if (!u) continue;
-    const dest = idx === -1
-      ? path.join(folder, "media/avatar.jpg")
-      : path.join(folder, `media/photo${idx}.jpg`);
-    const src = idx === -1 ? u.replace(/_normal\./, "_400x400.") : u;
+    const dest = path.join(folder, file);
+    const src = avatar ? u.replace(/_normal\./, "_400x400.") : u;
     try { download(src, dest); } catch { /* 跳过单张失败 */ }
   }
 
@@ -430,19 +671,31 @@ export async function collect(url: string): Promise<string> {
     console.log("yt-dlp 下载视频...");
     const base = ytdlpBase();
     const cookieFile = writeYtdlpCookies(getXCookies(), folder);
-    const r = spawnSync(base[0], [
-      ...base.slice(1),
-      "--cookies", cookieFile,
-      ...ytdlpProxyArgs(),
-      "--no-progress", "--no-playlist", "--merge-output-format", "mp4", "-f", "bv*+ba/best",
-      "-o", path.join(folder, "media/video.%(ext)s"), url,
-    ], { stdio: "inherit" });
+    const shouldDownload = shouldDownloadVideo(base, cookieFile, url);
+    const r = shouldDownload
+      ? spawnSync(base[0], [
+        ...base.slice(1),
+        "--cookies", cookieFile,
+        ...ytdlpProxyArgs(),
+        "--max-filesize", String(MAX_VIDEO_BYTES),
+        "--no-progress", "--no-playlist", "--merge-output-format", "mp4", "-f", "bv*+ba/best",
+        "-o", path.join(folder, "media/video.%(ext)s"), url,
+      ], { stdio: "inherit" })
+      : { status: 1, error: undefined };
     try { fs.unlinkSync(cookieFile); } catch { /* ignore */ }
     if (r.error) {
       console.warn(`yt-dlp 启动失败:${r.error.message}; PATH=${process.env.PATH ?? ""}`);
     }
-    if (r.status !== 0 || !fs.existsSync(path.join(folder, "media/video.mp4"))) {
-      console.warn("视频下载失败(已向 yt-dlp 传入 X cookie / 代理;post.json 仍保留 media 记录)");
+    const videoFile = path.join(folder, "media/video.mp4");
+    const downloaded = r.status === 0 && fs.existsSync(videoFile);
+    if (downloaded && fs.statSync(videoFile).size > MAX_VIDEO_BYTES) {
+      console.warn(`视频实际大小 ${formatBytes(fs.statSync(videoFile).size)},超过上限 ${formatBytes(MAX_VIDEO_BYTES)},删除并跳过`);
+      cleanupVideoFiles(folder);
+    }
+    if (r.status !== 0 || !fs.existsSync(videoFile)) {
+      post.media = post.media.filter(m => m.type !== "video" && m.type !== "animated_gif");
+      cleanupVideoFiles(folder);
+      console.warn("视频下载失败或超过大小上限,已跳过本地视频并从 post.json media 中移除");
     }
   }
 
@@ -450,7 +703,8 @@ export async function collect(url: string): Promise<string> {
   writeContentMd(post, folder);
 
   console.log(`\n✅ 采集完成:${folder}`);
-  console.log(`   content.md / post.json / media/(图 ${post.media.filter(m => m.type === "photo").length}${hasVideo ? " + 视频" : ""})`);
+  const imageCount = post.media.filter(m => m.type === "photo" || m.type === "article_cover" || m.type === "article_image").length;
+  console.log(`   content.md / post.json / media/(图 ${imageCount}${hasVideo ? " + 视频" : ""})`);
 
   renderCover(folder);
   return folder;
