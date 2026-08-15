@@ -37,3 +37,5 @@ node dist/collect/index.js $ARGUMENTS
 报告落地的文件夹路径与采到的媒体数。监控模式:`node dist/monitor/index.js`(盯 `watchlist.json`,新推自动采到当天目录;默认保留最近 7 天日目录,更早归 `_older/`)。
 
 历史回复缺少原帖时可运行：`node dist/backfill-replies/index.js <素材库目录> [handle]`。脚本只补写 `reply_to_tweet_id` / `reply_to`，不会重新翻译或下载媒体；删除、私密或受限原帖保留为空。临时失败会退避重试，连续三条失败时停止本轮，稍后重跑仅处理剩余项。
+
+只有 X GraphQL 持续限流时才显式追加 `--public-fallback`；该模式只向 `api.fxtwitter.com` 发送公开帖子 ID，不发送 Cookie，且不得替代新帖的 X 原始采集链路。
