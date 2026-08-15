@@ -13,6 +13,14 @@ export interface QuotedPost {
   text_en: string[];
 }
 
+export interface ReplyToPost {
+  tweet_id: string;      // 直接回复目标的状态 id
+  url: string;
+  created_at: string;
+  author: { name: string; handle: string };
+  text_en: string[];     // 被回复帖的原文；不混入当前回复的翻译
+}
+
 export interface PostData {
   tweet_id: string;      // URL 里的状态 id(文件夹后缀,跨 skill 复用的 key)
   url: string;
@@ -26,6 +34,8 @@ export interface PostData {
   metrics: { views: number; reply: number; retweet: number; like: number };
   is_retweet: boolean;   // 是否原生转推(内容已解包成原推)
   is_reply: boolean;     // 是否回复其他帖子
+  reply_to_tweet_id: string | null; // 即使原帖不可访问也保留直接父帖 id
+  reply_to: ReplyToPost | null;     // 原帖删除/私密/受限时为空
   quoted: QuotedPost | null;
   media: MediaItem[];
   target_lang: string;

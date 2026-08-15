@@ -6,7 +6,7 @@ import * as https from "https";
 import * as os from "os";
 import * as path from "path";
 import puppeteer, { CookieParam } from "puppeteer-core";
-import { MediaItem, PostData, QuotedPost } from "./types";
+import { MediaItem, PostData, QuotedPost, ReplyToPost } from "./types";
 
 // x-collect:X 源采集通道。抓推 → 翻译 → 下媒体 → 写 <LIBRARY>/<YYYY-MM-DD>/<date>_<handle>_<id>/{content.md, post.json, media/}。
 // 手动 collect 与 monitor 都按当天目录合并。
@@ -422,25 +422,56 @@ async function translate(paragraphs: string[]): Promise<string[]> {
 
 // ---------- 抓取 ----------
 
-async function fetchTweetJson(url: string): Promise<unknown> {
+export interface TweetJsonFetcher {
+  fetch(url: string): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
   const cookies = getXCookies();
   console.log(`注入 ${cookies.length} 个 x.com cookie`);
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox"] });
-  const page = await browser.newPage();
-  await page.setViewport({ width: 1280, height: 900 });
-  for (const c of cookies) { try { await page.setCookie(c); } catch { /* skip */ } }
+  return {
+    async fetch(url: string): Promise<unknown> {
+      const tweetId = url.match(/status\/(\d+)/)?.[1];
+      const page = await browser.newPage();
+      await page.setViewport({ width: 1280, height: 900 });
+      for (const cookie of cookies) { try { await page.setCookie(cookie); } catch { /* skip */ } }
 
-  let data: unknown = null;
-  page.on("response", async (resp) => {
-    const u = resp.url();
-    if (!u.includes("TweetDetail") && !u.includes("TweetResultByRestId")) return;
-    try { const j = await resp.json(); if (!data) data = j; } catch { /* ignore */ }
-  });
-  await page.goto(url, { waitUntil: "networkidle2", timeout: 30000 }).catch(() => {});
-  for (let i = 0; i < 20 && !data; i++) await new Promise(r => setTimeout(r, 500));
-  await browser.close();
-  if (!data) throw new Error("没截获到 GraphQL 数据(登录态/限流?)");
-  return data;
+      let data: unknown = null;
+      const responseTasks = new Set<Promise<void>>();
+      const handler = (response: { url(): string; json(): Promise<unknown> }) => {
+        const responseUrl = response.url();
+        if (!responseUrl.includes("TweetDetail") && !responseUrl.includes("TweetResultByRestId")) return;
+        const task = response.json().then(json => {
+          if (!data && (!tweetId || deepFind(json, tweetId))) data = json;
+        }).catch(() => {});
+        responseTasks.add(task);
+        void task.finally(() => responseTasks.delete(task));
+      };
+      page.on("response", handler);
+      try {
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
+        for (let i = 0; i < 20 && !data; i++) await new Promise(resolve => setTimeout(resolve, 500));
+        if (responseTasks.size > 0) await Promise.allSettled([...responseTasks]);
+        if (!data) throw new Error("没截获到 GraphQL 数据(登录态/限流?)");
+        return data;
+      } finally {
+        page.off("response", handler);
+        await page.close().catch(() => {});
+      }
+    },
+    close: () => browser.close(),
+  };
+}
+
+export async function fetchTweetJson(url: string): Promise<unknown> {
+  const fetcher = await createTweetJsonFetcher();
+  try {
+    return await fetcher.fetch(url);
+  } finally {
+    await fetcher.close();
+  }
 }
 
 // ---------- 解析(漏点修复都在这)----------
@@ -449,6 +480,42 @@ interface Extracted {
   post: PostData;
   hasVideo: boolean;
   rawMediaUrls: RawMediaDownload[]; // 待下载的图
+}
+
+// X 的回复对象本身带直接父帖 id；TweetDetail 通常还会把父帖对象放在同一响应中。
+// 这里只保留展示原文所需字段，避免把整份 GraphQL 响应写进素材库。
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost | null {
+  const node = deepFind(rootJson, tweetId);
+  if (!node) return null;
+  const source = unwrap(node);
+  const legacy = source?.legacy ?? {};
+  const userResult = source?.core?.user_results?.result;
+  const user = userResult?.core ?? userResult?.legacy ?? {};
+  const handle = String(user.screen_name ?? "").trim().replace(/^@/, "");
+  const article = extractArticle(articleResult(source));
+  const text = article?.text_en ?? toParagraphs(tweetText(source));
+  if (!handle || text.length === 0) return null;
+  return {
+    tweet_id: String(source.rest_id ?? tweetId),
+    url: `https://x.com/${handle}/status/${source.rest_id ?? tweetId}`,
+    created_at: String(legacy.created_at ?? ""),
+    author: {
+      name: String(user.name ?? handle),
+      handle: `@${handle}`,
+    },
+    text_en: text,
+  };
+}
+
+export async function fetchReplyToPost(
+  tweetId: string,
+  fetchJson: (url: string) => Promise<unknown> = fetchTweetJson,
+): Promise<ReplyToPost | null> {
+  const id = String(tweetId ?? "").trim();
+  if (!/^\d{1,20}$/.test(id)) return null;
+  const json = await fetchJson(`https://x.com/i/status/${id}`);
+  return extractReplyToPost(json, id);
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -469,6 +536,9 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
   const legacy = src.legacy ?? {};
   const article = extractArticle(articleResult(src));
   const text_en = article?.text_en ?? toParagraphs(tweetText(src));
+  const replyToTweetId = legacy.in_reply_to_status_id_str
+    ? String(legacy.in_reply_to_status_id_str)
+    : null;
 
   // 引用推
   const qResult = src.quoted_status_result?.result ?? node.quoted_status_result?.result;
@@ -521,7 +591,9 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
       like: legacy.favorite_count ?? 0,
     },
     is_retweet: isRetweet,
-    is_reply: Boolean(legacy.in_reply_to_status_id_str),
+    is_reply: Boolean(replyToTweetId),
+    reply_to_tweet_id: replyToTweetId,
+    reply_to: replyToTweetId ? extractReplyToPost(rootJson, replyToTweetId) : null,
     quoted,
     media,
     target_lang: TARGET_LANG,
@@ -591,6 +663,8 @@ function writeContentMd(post: PostData, folder: string): void {
 
 ${originalBody}
 
+${post.reply_to ? `## 回复的原帖 ${post.reply_to.author.handle}\n\n${post.reply_to.text_en.join("\n\n")}\n\n` : ""}
+
 ## 译文
 
 ${translatedBody}
@@ -651,6 +725,15 @@ export async function collect(url: string): Promise<string> {
   console.log("抓取推文...");
   const json = await fetchTweetJson(url);
   const { post, hasVideo, rawMediaUrls } = extract(json, tweetId, url);
+
+  if (post.reply_to_tweet_id && !post.reply_to) {
+    console.log("抓取回复原帖...");
+    try {
+      post.reply_to = await fetchReplyToPost(post.reply_to_tweet_id);
+    } catch (error) {
+      console.warn(`   原帖暂不可用: ${error}`);
+    }
+  }
 
   const shouldTranslate = post.text_en.length > 0 && !isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en);
   console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);

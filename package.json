@@ -7,8 +7,10 @@
   "scripts": {
     "collect": "node dist/collect/index.js",
     "monitor": "node dist/monitor/index.js",
+    "backfill:replies": "node dist/backfill-replies/index.js",
     "export-cookies": "node dist/export-cookies/index.js",
-    "build": "ncc build collect.ts -o dist/collect --quiet && ncc build monitor.ts -o dist/monitor --quiet && ncc build export-cookies.ts -o dist/export-cookies --quiet"
+    "build": "ncc build collect.ts -o dist/collect --quiet && ncc build monitor.ts -o dist/monitor --quiet && ncc build backfill-replies.ts -o dist/backfill-replies --quiet && ncc build export-cookies.ts -o dist/export-cookies --quiet",
+    "test": "pnpm run build && node --test tests/*.test.cjs"
   },
   "license": "ISC",
   "pnpm": {

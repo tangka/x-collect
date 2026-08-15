@@ -6,7 +6,7 @@ user-invocable: true
 
 X 源采集通道:抓推文 / X Article → 翻译 → 下载**全部媒体(图+视频,含 Article 封面图与正文内嵌图)** → 写入单条素材文件夹。
 手动采集和 monitor 自动采集都按天合并,产物在 `素材库/<YYYY-MM-DD>/<date>_<handle>_<id>/`。
-单条素材内含:`content.md`(文字+译文;Article 图片会插回正文位置)、`post.json`(结构化:作者/文本/指标/媒体/转推/引用)、`media/`(图片 + 视频)。
+单条素材内含:`content.md`(文字+译文;Article 图片会插回正文位置)、`post.json`(结构化:作者/文本/指标/媒体/转推/引用/回复目标原文)、`media/`(图片 + 视频)。
 
 下游:`x-cover` 读 `post.json` 出封面;`x-video-subtitle` 拿 `media/video.mp4` 出中英字幕。三者共用同一文件夹。
 
@@ -35,3 +35,5 @@ node dist/collect/index.js $ARGUMENTS
 ```
 
 报告落地的文件夹路径与采到的媒体数。监控模式:`node dist/monitor/index.js`(盯 `watchlist.json`,新推自动采到当天目录;默认保留最近 7 天日目录,更早归 `_older/`)。
+
+历史回复缺少原帖时可运行：`node dist/backfill-replies/index.js <素材库目录> [handle]`。脚本只补写 `reply_to_tweet_id` / `reply_to`，不会重新翻译或下载媒体；删除、私密或受限原帖保留为空。

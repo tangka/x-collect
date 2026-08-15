@@ -10,7 +10,13 @@ node dist/collect/index.js "https://x.com/.../status/..."
 产物在 `素材库/2026-06-09/<date>_<handle>_<id>/`:`content.md`、`post.json`、`media/`(图+视频)。
 下游 `x-cover`(读 post.json 出封面)、`x-video-subtitle`(media/video.mp4 出字幕)共用此文件夹。
 
-修复了旧 x-post-cover 的漏点:媒体下载、转推全文(retweeted_status)、长推(note_tweet)、引用推(quoted_status)。
+修复了旧 x-post-cover 的漏点:媒体下载、转推全文(retweeted_status)、长推(note_tweet)、引用推(quoted_status)、回复目标原文。
+
+回复素材会在 `post.json` 中保留 `reply_to_tweet_id` 与可读取的 `reply_to` 原帖。历史素材可按账号回填：
+
+```bash
+node dist/backfill-replies/index.js "/path/to/素材库" thsottiaux
+```
 
 ## 装
 - `.env`:`DEEPSEEK_API_KEY`(复用同一 key)、可选 `LIBRARY`。
