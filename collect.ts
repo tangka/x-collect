@@ -411,17 +411,19 @@ export function parseTranslatedParagraphs(text: string, expectedCount: number): 
   return translated;
 }
 
-async function translate(paragraphs: string[]): Promise<string[]> {
+async function requestTranslation(paragraphs: string[], strict: boolean): Promise<string> {
   const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (paragraphs.length === 0) return [];
   if (!apiKey) throw new Error("DEEPSEEK_API_KEY 未配置");
   const input = paragraphs.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
+  const strictInstruction = strict
+    ? ` There are exactly ${paragraphs.length} input paragraphs. Return exactly ${paragraphs.length} non-empty numbered translation paragraphs and do not omit any text.`
+    : "";
   const body = JSON.stringify({
     model: process.env.DEEPSEEK_MODEL || "deepseek-v4-flash",
-    max_tokens: 2048,
+    max_tokens: strict ? 4096 : 2048,
     messages: [{
       role: "user",
-      content: `Translate the following tweet paragraphs into ${TARGET_LANG_NAME}. Keep paragraph numbers. Leave technical terms (Codex, ChatGPT, token, etc.) in English. Output only the translation, no explanations.\n\n${input}`,
+      content: `Translate the following tweet paragraphs into ${TARGET_LANG_NAME}. Keep paragraph numbers. Leave technical terms (Codex, ChatGPT, token, etc.) in English. Output only the translation, no explanations.${strictInstruction}\n\n${input}`,
     }],
   });
   const response = await new Promise<{ status: number; raw: string }>((resolve, reject) => {
@@ -435,8 +437,21 @@ async function translate(paragraphs: string[]): Promise<string[]> {
   if (response.status >= 400 || payload.error) {
     throw new Error(`翻译 API 失败 (${response.status}): ${payload.error?.message || "未知错误"}`);
   }
-  const text: string = payload.choices?.[0]?.message?.content ?? "";
-  return parseTranslatedParagraphs(text, paragraphs.length);
+  return payload.choices?.[0]?.message?.content ?? "";
+}
+
+async function translate(paragraphs: string[]): Promise<string[]> {
+  if (paragraphs.length === 0) return [];
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const text = await requestTranslation(paragraphs, attempt > 0);
+      return parseTranslatedParagraphs(text, paragraphs.length);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("翻译失败");
 }
 
 // ---------- 抓取 ----------
