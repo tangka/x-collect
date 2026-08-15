@@ -18,6 +18,8 @@ node dist/collect/index.js "https://x.com/.../status/..."
 node dist/backfill-replies/index.js "/path/to/素材库" thsottiaux
 ```
 
+回填会自动重试临时失败；若连续三条仍无法取得 GraphQL 数据，会停止本轮，稍后重跑时仅处理尚未补齐的回复。
+
 ## 装
 - `.env`:`DEEPSEEK_API_KEY`(复用同一 key)、可选 `LIBRARY`。
 - `npm install && npm run build`(ncc 打包到 dist/{collect,monitor,export-cookies}/)。
