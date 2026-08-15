@@ -388,6 +388,29 @@ function extractArticle(article: any): ArticleExtracted | null {
   return { text_en, content_md, cover_text_zh, media, rawMediaUrls };
 }
 
+export function parseTranslatedParagraphs(text: string, expectedCount: number): string[] {
+  const normalized = String(text ?? "").trim();
+  if (expectedCount === 0) return [];
+  if (expectedCount === 1) {
+    if (!normalized) throw new Error("翻译段数不匹配: 0/1");
+    if (!/^\[1\]\s*/.test(normalized)) return [normalized];
+    const fragments = normalized
+      .split(/(?=\[\d+\])/)
+      .map(fragment => fragment.replace(/^\[\d+\]\s*/, "").trim())
+      .filter(Boolean);
+    if (fragments.length === 0) throw new Error("翻译段数不匹配: 0/1");
+    return [fragments.join("\n")];
+  }
+  const translated = normalized
+    .split(/(?=\[\d+\])/)
+    .map(fragment => fragment.replace(/^\[\d+\]\s*/, "").trim())
+    .filter(Boolean);
+  if (translated.length !== expectedCount) {
+    throw new Error(`翻译段数不匹配: ${translated.length}/${expectedCount}`);
+  }
+  return translated;
+}
+
 async function translate(paragraphs: string[]): Promise<string[]> {
   const apiKey = process.env.DEEPSEEK_API_KEY;
   if (paragraphs.length === 0) return [];
@@ -413,11 +436,7 @@ async function translate(paragraphs: string[]): Promise<string[]> {
     throw new Error(`翻译 API 失败 (${response.status}): ${payload.error?.message || "未知错误"}`);
   }
   const text: string = payload.choices?.[0]?.message?.content ?? "";
-  const translated = text.split(/(?=\[\d+\])/).map(s => s.replace(/^\[\d+\]\s*/, "").trim()).filter(Boolean);
-  if (translated.length !== paragraphs.length) {
-    throw new Error(`翻译段数不匹配: ${translated.length}/${paragraphs.length}`);
-  }
-  return translated;
+  return parseTranslatedParagraphs(text, paragraphs.length);
 }
 
 // ---------- 抓取 ----------

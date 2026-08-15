@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   extract,
+  parseTranslatedParagraphs,
   replyToNeedsTranslation,
   translateReplyToPost,
 } = require('../dist/collect/index.js');
@@ -112,4 +113,12 @@ test('does not call translation for Chinese or already translated parent posts',
   assert.deepEqual(chinese.text_zh, []);
   assert.deepEqual(translated.text_zh, ['已经翻译']);
   assert.equal(calls, 0);
+});
+
+test('keeps one parent paragraph when the translator omits or adds numbering', () => {
+  assert.deepEqual(parseTranslatedParagraphs('没有编号的中文译文', 1), ['没有编号的中文译文']);
+  assert.deepEqual(
+    parseTranslatedParagraphs('[1] 第一行\n\n[2] 模型误加的第二行', 1),
+    ['第一行\n模型误加的第二行']
+  );
 });
