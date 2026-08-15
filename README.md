@@ -10,15 +10,15 @@ node dist/collect/index.js "https://x.com/.../status/..."
 产物在 `素材库/2026-06-09/<date>_<handle>_<id>/`:`content.md`、`post.json`、`media/`(图+视频)。
 下游 `x-cover`(读 post.json 出封面)、`x-video-subtitle`(media/video.mp4 出字幕)共用此文件夹。
 
-修复了旧 x-post-cover 的漏点:媒体下载、转推全文(retweeted_status)、长推(note_tweet)、引用推(quoted_status)、回复目标原文。
+修复了旧 x-post-cover 的漏点:媒体下载、转推全文(retweeted_status)、长推(note_tweet)、引用推(quoted_status)、回复目标原文与中文译文。
 
-回复素材会在 `post.json` 中保留 `reply_to_tweet_id` 与可读取的 `reply_to` 原帖。历史素材可按账号回填：
+回复素材会在 `post.json` 中保留 `reply_to_tweet_id` 与可读取的 `reply_to` 原帖；`reply_to.text_en` 保存原文，`reply_to.text_zh` 保存逐段中文译文。历史素材可按账号补齐原帖并补译已有原帖：
 
 ```bash
 node dist/backfill-replies/index.js "/path/to/素材库" thsottiaux
 ```
 
-回填会自动重试临时失败；若连续三条仍无法取得 GraphQL 数据，会停止本轮，稍后重跑时仅处理尚未补齐的回复。
+回填会直接翻译已经落盘的父帖；只有缺少父帖上下文时才请求 X。临时失败会自动重试；若连续三条仍失败，会停止本轮，稍后重跑时仅处理尚未补齐的回复。
 
 若 X GraphQL 持续限流，可显式追加 `--public-fallback`。该模式只把公开帖子 ID 发送给 `api.fxtwitter.com`，不发送 X Cookie；仅用于历史补录，日常新帖仍由 X 原始响应采集。
 

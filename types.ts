@@ -18,7 +18,9 @@ export interface ReplyToPost {
   url: string;
   created_at: string;
   author: { name: string; handle: string };
-  text_en: string[];     // 被回复帖的原文；不混入当前回复的翻译
+  text_en: string[];     // 被回复帖的原文；不混入当前回复正文
+  text_zh: string[];     // 被回复帖译文，逐段与 text_en 对齐
+  source_lang?: string;
 }
 
 export interface PostData {

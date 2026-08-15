@@ -505,6 +505,8 @@ export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost 
       handle: `@${handle}`,
     },
     text_en: text,
+    text_zh: [],
+    source_lang: String(legacy.lang ?? ""),
   };
 }
 
@@ -651,6 +653,8 @@ function writeContentMd(post: PostData, folder: string): void {
   const translatedBody = post.text_zh.length
     ? post.text_zh.join("\n\n")
     : (isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en) && TARGET_LANG === "zh" ? "原文已是中文。" : "");
+  const replyToOriginal = post.reply_to?.text_en.join("\n\n") ?? "";
+  const replyToTranslation = post.reply_to?.text_zh?.join("\n\n") ?? "";
   const md = `# ${post.author.name} (${post.author.handle})${post.is_retweet ? "  · 转推" : ""}
 
 **${labels.time}：** ${post.created_at}
@@ -663,7 +667,7 @@ function writeContentMd(post: PostData, folder: string): void {
 
 ${originalBody}
 
-${post.reply_to ? `## 回复的原帖 ${post.reply_to.author.handle}\n\n${post.reply_to.text_en.join("\n\n")}\n\n` : ""}
+${post.reply_to ? `## 回复的原帖（原文）${post.reply_to.author.handle}\n\n${replyToOriginal}\n\n${replyToTranslation ? `## 回复的原帖（译文）\n\n${replyToTranslation}\n\n` : ""}` : ""}
 
 ## 译文
 
@@ -718,6 +722,33 @@ function isSameTargetLang(sourceLang: string | undefined, targetLang: string, pa
   return hanCount >= 20;
 }
 
+export function replyToNeedsTranslation(replyTo: ReplyToPost | null | undefined): boolean {
+  if (!replyTo || !Array.isArray(replyTo.text_en) || replyTo.text_en.length === 0) return false;
+  const translated = Array.isArray(replyTo.text_zh) ? replyTo.text_zh : [];
+  if (
+    translated.length === replyTo.text_en.length
+    && translated.every(paragraph => String(paragraph ?? "").trim().length > 0)
+  ) return false;
+  return !isSameTargetLang(replyTo.source_lang, TARGET_LANG, replyTo.text_en);
+}
+
+export async function translateReplyToPost(
+  replyTo: ReplyToPost | null,
+  translateParagraphs: (paragraphs: string[]) => Promise<string[]> = translate,
+): Promise<ReplyToPost | null> {
+  if (!replyTo) return null;
+  if (!replyToNeedsTranslation(replyTo)) {
+    return {
+      ...replyTo,
+      text_zh: Array.isArray(replyTo.text_zh) ? replyTo.text_zh : [],
+    };
+  }
+  return {
+    ...replyTo,
+    text_zh: await translateParagraphs(replyTo.text_en),
+  };
+}
+
 export async function collect(url: string): Promise<string> {
   const tweetId = url.match(/status\/(\d+)/)?.[1];
   if (!tweetId) throw new Error("URL 里没有 status/<id>");
@@ -738,6 +769,9 @@ export async function collect(url: string): Promise<string> {
   const shouldTranslate = post.text_en.length > 0 && !isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en);
   console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);
   post.text_zh = shouldTranslate ? await translate(post.text_en) : [];
+  const replyToParagraphs = replyToNeedsTranslation(post.reply_to) ? post.reply_to!.text_en.length : 0;
+  console.log(`翻译回复原帖 ${replyToParagraphs} 段...`);
+  post.reply_to = await translateReplyToPost(post.reply_to);
 
   const folder = resolveFolder(post);
 

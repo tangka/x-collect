@@ -1,12 +1,19 @@
 import "dotenv/config";
 import * as fs from "fs";
 import * as path from "path";
-import { createTweetJsonFetcher, extract, fetchReplyToPost, TweetJsonFetcher } from "./collect";
-import { PostData } from "./types";
-import { ReplyToPost } from "./types";
+import {
+  createTweetJsonFetcher,
+  extract,
+  fetchReplyToPost,
+  replyToNeedsTranslation,
+  translateReplyToPost,
+  TweetJsonFetcher,
+} from "./collect";
+import { PostData, ReplyToPost } from "./types";
 
 const RETRY_BACKOFF_MS = [5000, 15000];
 const MAX_CONSECUTIVE_FAILURES = 3;
+type BackfillResult = "filled" | "translated" | "unavailable" | "skipped";
 
 function listPostFiles(root: string): string[] {
   const files: string[] = [];
@@ -71,7 +78,7 @@ async function fetchPublicTweet(tweetId: string): Promise<PublicTweet> {
 
 async function backfillFileFromPublicProxy(
   file: string,
-): Promise<"filled" | "unavailable" | "skipped"> {
+): Promise<BackfillResult> {
   const existing = JSON.parse(fs.readFileSync(file, "utf8")) as PostData;
   if (existing.is_reply !== true || existing.reply_to) return "skipped";
   const tweetId = String(existing.tweet_id ?? "");
@@ -89,22 +96,24 @@ async function backfillFileFromPublicProxy(
       created_at: parent.createdAt,
       author: parent.author,
       text_en: [parent.text],
+      text_zh: [],
     };
   } catch {
     replyTo = null;
   }
+  const translatedReplyTo = await translateReplyToPost(replyTo);
   writeJsonAtomic(file, {
     ...existing,
     reply_to_tweet_id: replyToTweetId,
-    reply_to: replyTo,
+    reply_to: translatedReplyTo,
   });
-  return replyTo ? "filled" : "unavailable";
+  return translatedReplyTo ? "filled" : "unavailable";
 }
 
 async function backfillFile(
   file: string,
   fetcher: TweetJsonFetcher,
-): Promise<"filled" | "unavailable" | "skipped"> {
+): Promise<BackfillResult> {
   const existing = JSON.parse(fs.readFileSync(file, "utf8")) as PostData;
   if (existing.is_reply !== true || existing.reply_to) return "skipped";
   const tweetId = String(existing.tweet_id ?? "");
@@ -125,18 +134,28 @@ async function backfillFile(
       replyTo = null;
     }
   }
+  const translatedReplyTo = await translateReplyToPost(replyTo);
   writeJsonAtomic(file, {
     ...existing,
     reply_to_tweet_id: refreshed.reply_to_tweet_id,
-    reply_to: replyTo,
+    reply_to: translatedReplyTo,
   });
-  return replyTo ? "filled" : "unavailable";
+  return translatedReplyTo ? "filled" : "unavailable";
+}
+
+async function translateStoredReplyTo(file: string): Promise<BackfillResult> {
+  const existing = JSON.parse(fs.readFileSync(file, "utf8")) as PostData;
+  if (existing.is_reply !== true || !existing.reply_to) return "skipped";
+  if (!replyToNeedsTranslation(existing.reply_to)) return "skipped";
+  const replyTo = await translateReplyToPost(existing.reply_to);
+  writeJsonAtomic(file, { ...existing, reply_to: replyTo });
+  return "translated";
 }
 
 async function backfillFileWithRetry(
   file: string,
   fetcher: TweetJsonFetcher,
-): Promise<"filled" | "unavailable" | "skipped"> {
+): Promise<BackfillResult> {
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await backfillFile(file, fetcher);
@@ -162,29 +181,43 @@ async function main(): Promise<void> {
     try {
       const post = JSON.parse(fs.readFileSync(file, "utf8")) as PostData;
       return post.is_reply === true
-        && !post.reply_to
+        && (!post.reply_to || replyToNeedsTranslation(post.reply_to))
         && normalizedHandle(post.author?.handle) === handle;
     } catch {
       return false;
     }
   });
-  console.log(`待回填 @${handle} 回复 ${candidates.length} 条`);
+  const contextCandidates = candidates.filter(file => {
+    const post = JSON.parse(fs.readFileSync(file, "utf8")) as PostData;
+    return !post.reply_to;
+  });
+  console.log(`待补齐 @${handle} 回复 ${candidates.length} 条（缺原帖 ${contextCandidates.length}，待翻译 ${candidates.length - contextCandidates.length}）`);
 
   let filled = 0;
+  let translated = 0;
   let unavailable = 0;
   let failed = 0;
   let consecutiveFailures = 0;
   let stoppedForRateLimit = false;
-  const fetcher = publicFallback ? null : await createTweetJsonFetcher();
-  if (publicFallback) console.warn("公开备用通道已启用：只向 api.fxtwitter.com 发送公开帖子 id，不发送 X Cookie。");
+  const fetcher = !publicFallback && contextCandidates.length > 0
+    ? await createTweetJsonFetcher()
+    : null;
+  if (publicFallback && contextCandidates.length > 0) {
+    console.warn("公开备用通道已启用：只向 api.fxtwitter.com 发送公开帖子 id，不发送 X Cookie。");
+  }
   try {
     for (const [index, file] of candidates.entries()) {
       console.log(`[${index + 1}/${candidates.length}] ${file}`);
       try {
-        const result = publicFallback
-          ? await backfillFileFromPublicProxy(file)
-          : await backfillFileWithRetry(file, fetcher!);
+        const post = JSON.parse(fs.readFileSync(file, "utf8")) as PostData;
+        const needsContext = !post.reply_to;
+        const result = needsContext
+          ? publicFallback
+            ? await backfillFileFromPublicProxy(file)
+            : await backfillFileWithRetry(file, fetcher!)
+          : await translateStoredReplyTo(file);
         if (result === "filled") filled += 1;
+        else if (result === "translated") translated += 1;
         else if (result === "unavailable") unavailable += 1;
         consecutiveFailures = 0;
       } catch (error) {
@@ -193,16 +226,18 @@ async function main(): Promise<void> {
         console.error(`  回填失败: ${error}`);
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           stoppedForRateLimit = true;
-          console.error(`  连续失败 ${consecutiveFailures} 条，停止本轮以保护 X 登录态；稍后重跑只处理剩余项。`);
+          console.error(`  连续失败 ${consecutiveFailures} 条，停止本轮以避免持续请求上游；稍后重跑只处理剩余项。`);
           break;
         }
       }
-      if (index + 1 < candidates.length) await new Promise(resolve => setTimeout(resolve, 1000));
+      if (contextCandidates.includes(file) && index + 1 < candidates.length) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
     }
   } finally {
     if (fetcher) await fetcher.close();
   }
-  console.log(`完成: 已回填 ${filled}，原帖不可用 ${unavailable}，失败 ${failed}${stoppedForRateLimit ? '，已提前停止' : ''}`);
+  console.log(`完成: 已回填 ${filled}，已补译 ${translated}，原帖不可用 ${unavailable}，失败 ${failed}${stoppedForRateLimit ? '，已提前停止' : ''}`);
   if (failed > 0 || stoppedForRateLimit) process.exitCode = 1;
 }
 
