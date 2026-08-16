@@ -41,4 +41,10 @@ export interface PostData {
   quoted: QuotedPost | null;
   media: MediaItem[];
   target_lang: string;
+  translation?: {
+    status: "pending" | "complete" | "not_required";
+    target_lang: string;
+    attempted_at?: string;
+    error?: string;
+  };
 }

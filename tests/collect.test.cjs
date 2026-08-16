@@ -1,9 +1,13 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const {
   buildTranslationPrompt,
   extract,
   replyToNeedsTranslation,
+  translateAndPersistPost,
   translateWithCodex,
   translateReplyToPost,
   translationOutputSchema,
@@ -177,4 +181,56 @@ test('rejects incomplete or invalid Codex translations', async () => {
     translateWithCodex(['First'], { codex: fakeCodex('not-json'), timeoutMs: 1_000 }),
     /Codex 翻译返回了无效 JSON/
   );
+});
+
+test('persists the English source as pending before a translation failure', async t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'x-collect-pending-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const post = extract(
+    tweet('300', 'thsottiaux', 'Source text survives translator outages'),
+    '300',
+    'https://x.com/thsottiaux/status/300'
+  ).post;
+
+  await assert.rejects(
+    translateAndPersistPost(post, folder, async () => {
+      throw new Error('translator temporarily unavailable');
+    }),
+    /translator temporarily unavailable/
+  );
+
+  const saved = JSON.parse(fs.readFileSync(path.join(folder, 'post.json'), 'utf8'));
+  assert.deepEqual(saved.text_en, ['Source text survives translator outages']);
+  assert.deepEqual(saved.text_zh, []);
+  assert.equal(saved.translation.status, 'pending');
+  assert.equal(saved.translation.target_lang, 'zh');
+  assert.match(saved.translation.error, /translator temporarily unavailable/);
+  assert.match(fs.readFileSync(path.join(folder, 'content.md'), 'utf8'), /译文待补，英文原文已保存/);
+  assert.deepEqual(fs.readdirSync(folder).filter(name => name.endsWith('.tmp')), []);
+});
+
+test('completes a previously pending source without re-fetching it', async t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'x-collect-complete-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const post = extract(
+    tweet('301', 'thsottiaux', 'Retry the saved source'),
+    '301',
+    'https://x.com/thsottiaux/status/301'
+  ).post;
+  post.translation = {
+    status: 'pending',
+    target_lang: 'zh',
+    attempted_at: '2026-08-16T00:00:00.000Z',
+    error: 'old failure'
+  };
+
+  await translateAndPersistPost(post, folder, async paragraphs => {
+    assert.deepEqual(paragraphs, ['Retry the saved source']);
+    return ['重试已保存的原文'];
+  });
+
+  const saved = JSON.parse(fs.readFileSync(path.join(folder, 'post.json'), 'utf8'));
+  assert.deepEqual(saved.text_zh, ['重试已保存的原文']);
+  assert.equal(saved.translation.status, 'complete');
+  assert.equal('error' in saved.translation, false);
 });

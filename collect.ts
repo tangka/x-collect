@@ -630,7 +630,9 @@ function writeContentMd(post: PostData, folder: string): void {
   const originalBody = (post.content_md?.length ? post.content_md : post.text_en).join("\n\n");
   const translatedBody = post.text_zh.length
     ? post.text_zh.join("\n\n")
-    : (isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en) && TARGET_LANG === "zh" ? "原文已是中文。" : "");
+    : (isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en) && TARGET_LANG === "zh"
+      ? "原文已是中文。"
+      : (post.translation?.status === "pending" ? "（译文待补，英文原文已保存。）" : ""));
   const replyToOriginal = post.reply_to?.text_en.join("\n\n") ?? "";
   const replyToTranslation = post.reply_to?.text_zh?.join("\n\n") ?? "";
   const md = `# ${post.author.name} (${post.author.handle})${post.is_retweet ? "  · 转推" : ""}
@@ -654,6 +656,14 @@ ${post.quoted ? `\n## 引用推 ${post.quoted.author}\n\n${post.quoted.text_en.j
     post.media.length ? `\n## 媒体\n\n${post.media.map(m => `- ${m.type}: ${m.file}`).join("\n")}\n` : ""
   }`;
   fs.writeFileSync(path.join(folder, "content.md"), md);
+}
+
+function writePostFiles(post: PostData, folder: string): void {
+  const postPath = path.join(folder, "post.json");
+  const tempPath = path.join(folder, `.post.json.${process.pid}.tmp`);
+  fs.writeFileSync(tempPath, `${JSON.stringify(post, null, 2)}\n`);
+  fs.renameSync(tempPath, postPath);
+  writeContentMd(post, folder);
 }
 
 // ---------- 主流程 ----------
@@ -727,6 +737,65 @@ export async function translateReplyToPost(
   };
 }
 
+function hasCompleteTranslation(source: string[], translated: string[]): boolean {
+  return source.length > 0
+    && translated.length === source.length
+    && translated.every(paragraph => String(paragraph ?? "").trim().length > 0);
+}
+
+function postBodyNeedsTranslation(post: PostData): boolean {
+  if (post.text_en.length === 0 || isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en)) return false;
+  return !hasCompleteTranslation(post.text_en, post.text_zh);
+}
+
+function translationErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw.replace(/\s+/g, " ").trim().slice(0, 500) || "翻译失败";
+}
+
+export async function translateAndPersistPost(
+  post: PostData,
+  folder: string,
+  translateParagraphs: (paragraphs: string[]) => Promise<string[]> = translate,
+): Promise<void> {
+  const bodyNeedsTranslation = postBodyNeedsTranslation(post);
+  const parentNeedsTranslation = replyToNeedsTranslation(post.reply_to);
+  const alreadyTranslated = hasCompleteTranslation(post.text_en, post.text_zh)
+    || Boolean(post.reply_to && hasCompleteTranslation(post.reply_to.text_en, post.reply_to.text_zh));
+  const translationRequired = bodyNeedsTranslation || parentNeedsTranslation || alreadyTranslated;
+
+  post.translation = {
+    status: translationRequired && (bodyNeedsTranslation || parentNeedsTranslation) ? "pending" : (translationRequired ? "complete" : "not_required"),
+    target_lang: TARGET_LANG,
+    ...(bodyNeedsTranslation || parentNeedsTranslation ? { attempted_at: new Date().toISOString() } : {}),
+  };
+  writePostFiles(post, folder);
+
+  if (!bodyNeedsTranslation && !parentNeedsTranslation) return;
+
+  try {
+    if (bodyNeedsTranslation) post.text_zh = await translateParagraphs(post.text_en);
+    if (parentNeedsTranslation && post.reply_to) {
+      post.reply_to = await translateReplyToPost(post.reply_to, translateParagraphs);
+    }
+    post.translation = {
+      status: "complete",
+      target_lang: TARGET_LANG,
+      attempted_at: new Date().toISOString(),
+    };
+    writePostFiles(post, folder);
+  } catch (error) {
+    post.translation = {
+      status: "pending",
+      target_lang: TARGET_LANG,
+      attempted_at: new Date().toISOString(),
+      error: translationErrorMessage(error),
+    };
+    writePostFiles(post, folder);
+    throw error;
+  }
+}
+
 export async function collect(url: string): Promise<string> {
   const tweetId = url.match(/status\/(\d+)/)?.[1];
   if (!tweetId) throw new Error("URL 里没有 status/<id>");
@@ -744,14 +813,12 @@ export async function collect(url: string): Promise<string> {
     }
   }
 
-  const shouldTranslate = post.text_en.length > 0 && !isSameTargetLang(post.source_lang, TARGET_LANG, post.text_en);
-  console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);
-  post.text_zh = shouldTranslate ? await translate(post.text_en) : [];
-  const replyToParagraphs = replyToNeedsTranslation(post.reply_to) ? post.reply_to!.text_en.length : 0;
-  console.log(`翻译回复原帖 ${replyToParagraphs} 段...`);
-  post.reply_to = await translateReplyToPost(post.reply_to);
-
   const folder = resolveFolder(post);
+  const shouldTranslate = postBodyNeedsTranslation(post);
+  const replyToParagraphs = replyToNeedsTranslation(post.reply_to) ? post.reply_to!.text_en.length : 0;
+  console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);
+  console.log(`翻译回复原帖 ${replyToParagraphs} 段...`);
+  await translateAndPersistPost(post, folder);
 
   // 下图片 + 头像
   for (const { url: u, file, avatar } of rawMediaUrls) {
@@ -794,8 +861,7 @@ export async function collect(url: string): Promise<string> {
     }
   }
 
-  fs.writeFileSync(path.join(folder, "post.json"), JSON.stringify(post, null, 2));
-  writeContentMd(post, folder);
+  writePostFiles(post, folder);
 
   console.log(`\n✅ 采集完成:${folder}`);
   const imageCount = post.media.filter(m => m.type === "photo" || m.type === "article_cover" || m.type === "article_image").length;
