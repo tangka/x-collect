@@ -2,11 +2,13 @@ import "dotenv/config";
 import { execSync, spawnSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
-import * as https from "https";
 import * as os from "os";
 import * as path from "path";
 import puppeteer, { CookieParam } from "puppeteer-core";
+import { translateWithCodex } from "./codex-translator";
 import { MediaItem, PostData, QuotedPost, ReplyToPost } from "./types";
+
+export { buildTranslationPrompt, translateWithCodex, translationOutputSchema } from "./codex-translator";
 
 // x-collect:X 源采集通道。抓推 → 翻译 → 下媒体 → 写 <LIBRARY>/<YYYY-MM-DD>/<date>_<handle>_<id>/{content.md, post.json, media/}。
 // 手动 collect 与 monitor 都按当天目录合并。
@@ -32,11 +34,6 @@ const MAX_VIDEO_BYTES = (() => {
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_MAX_VIDEO_BYTES;
   return raw === process.env.X_COLLECT_MAX_VIDEO_MB ? Math.floor(n * 1024 * 1024) : Math.floor(n);
 })();
-const LANG_NAMES: Record<string, string> = {
-  zh: "Chinese", ja: "Japanese", ko: "Korean", fr: "French",
-  de: "German", es: "Spanish", pt: "Portuguese", ru: "Russian", ar: "Arabic",
-};
-const TARGET_LANG_NAME = LANG_NAMES[TARGET_LANG] ?? TARGET_LANG;
 
 // ---------- cookie(macOS Chrome 解密 / 或 cookies.json)----------
 
@@ -388,65 +385,12 @@ function extractArticle(article: any): ArticleExtracted | null {
   return { text_en, content_md, cover_text_zh, media, rawMediaUrls };
 }
 
-export function parseTranslatedParagraphs(text: string, expectedCount: number): string[] {
-  const normalized = String(text ?? "").trim();
-  if (expectedCount === 0) return [];
-  if (expectedCount === 1) {
-    if (!normalized) throw new Error("翻译段数不匹配: 0/1");
-    if (!/^\[1\]\s*/.test(normalized)) return [normalized];
-    const fragments = normalized
-      .split(/(?=\[\d+\])/)
-      .map(fragment => fragment.replace(/^\[\d+\]\s*/, "").trim())
-      .filter(Boolean);
-    if (fragments.length === 0) throw new Error("翻译段数不匹配: 0/1");
-    return [fragments.join("\n")];
-  }
-  const translated = normalized
-    .split(/(?=\[\d+\])/)
-    .map(fragment => fragment.replace(/^\[\d+\]\s*/, "").trim())
-    .filter(Boolean);
-  if (translated.length !== expectedCount) {
-    throw new Error(`翻译段数不匹配: ${translated.length}/${expectedCount}`);
-  }
-  return translated;
-}
-
-async function requestTranslation(paragraphs: string[], strict: boolean): Promise<string> {
-  const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey) throw new Error("DEEPSEEK_API_KEY 未配置");
-  const input = paragraphs.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
-  const strictInstruction = strict
-    ? ` There are exactly ${paragraphs.length} input paragraphs. Return exactly ${paragraphs.length} non-empty numbered translation paragraphs and do not omit any text.`
-    : "";
-  const body = JSON.stringify({
-    model: process.env.DEEPSEEK_MODEL || "deepseek-v4-flash",
-    max_tokens: strict ? 4096 : 2048,
-    messages: [{
-      role: "user",
-      content: `Translate the following tweet paragraphs into ${TARGET_LANG_NAME}. Keep paragraph numbers. Leave technical terms (Codex, ChatGPT, token, etc.) in English. Output only the translation, no explanations.${strictInstruction}\n\n${input}`,
-    }],
-  });
-  const response = await new Promise<{ status: number; raw: string }>((resolve, reject) => {
-    const req = https.request(
-      { hostname: "api.deepseek.com", path: "/chat/completions", method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` } },
-      res => { const chunks: Buffer[] = []; res.on("data", (c: Buffer) => { chunks.push(c); }); res.on("end", () => resolve({ status: res.statusCode || 0, raw: Buffer.concat(chunks).toString("utf8") })); });
-    req.on("error", reject); req.write(body); req.end();
-  });
-  const payload = JSON.parse(response.raw);
-  if (response.status >= 400 || payload.error) {
-    throw new Error(`翻译 API 失败 (${response.status}): ${payload.error?.message || "未知错误"}`);
-  }
-  return payload.choices?.[0]?.message?.content ?? "";
-}
-
 async function translate(paragraphs: string[]): Promise<string[]> {
   if (paragraphs.length === 0) return [];
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const text = await requestTranslation(paragraphs, attempt > 0);
-      return parseTranslatedParagraphs(text, paragraphs.length);
+      return await translateWithCodex(paragraphs, { targetLang: TARGET_LANG });
     } catch (error) {
       lastError = error;
     }

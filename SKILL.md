@@ -16,8 +16,8 @@ X 源采集通道:抓推文 / X Article → 翻译 → 下载**全部媒体(图+
 SKILL_DIR="$HOME/.claude/skills/x-collect"
 [ -d "$SKILL_DIR" ] || SKILL_DIR="$HOME/Code/scripts/x-collect"
 miss=""
-grep -q '^DEEPSEEK_API_KEY=' "$SKILL_DIR/.env" 2>/dev/null || miss="$miss DEEPSEEK_API_KEY"
 [ -f "$SKILL_DIR/dist/collect/index.js" ] || miss="$miss build(pnpm/npm run build)"
+[ -x "$SKILL_DIR/node_modules/.bin/codex" ] || command -v codex >/dev/null || miss="$miss codex(login required)"
 command -v uvx >/dev/null || miss="$miss uvx(yt-dlp 下视频用)"
 echo "SKILL_DIR=$SKILL_DIR"
 [ -z "$miss" ] && echo "READY" || echo "NEEDS:$miss"
@@ -25,7 +25,7 @@ echo "SKILL_DIR=$SKILL_DIR"
 
 ## Step 2 — act
 
-**If `NEEDS:`**:`.env` 填 `DEEPSEEK_API_KEY`(复用同一 key);`cd "$SKILL_DIR" && npm install && npm run build`;`brew install uv`。
+**If `NEEDS:`**:先完成本机 Codex 登录；`cd "$SKILL_DIR" && npm install && npm run build`;`brew install uv`。
 
 **If `READY`**(`$ARGUMENTS` 为 X 链接;需 `http(s)_proxy`,私有视频需 Chrome 登录态):
 

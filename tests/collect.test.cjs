@@ -1,10 +1,12 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
+  buildTranslationPrompt,
   extract,
-  parseTranslatedParagraphs,
   replyToNeedsTranslation,
+  translateWithCodex,
   translateReplyToPost,
+  translationOutputSchema,
 } = require('../dist/collect/index.js');
 
 function tweet(id, handle, text, overrides = {}) {
@@ -115,10 +117,64 @@ test('does not call translation for Chinese or already translated parent posts',
   assert.equal(calls, 0);
 });
 
-test('keeps one parent paragraph when the translator omits or adds numbering', () => {
-  assert.deepEqual(parseTranslatedParagraphs('没有编号的中文译文', 1), ['没有编号的中文译文']);
-  assert.deepEqual(
-    parseTranslatedParagraphs('[1] 第一行\n\n[2] 模型误加的第二行', 1),
-    ['第一行\n模型误加的第二行']
+test('translates through a locked-down Codex thread with exact structured output', async () => {
+  const calls = [];
+  const codex = {
+    startThread(options) {
+      calls.push({ type: 'start', options });
+      return {
+        async run(prompt, options) {
+          calls.push({ type: 'run', prompt, options });
+          return { finalResponse: JSON.stringify({ translations: ['第一段', '第二段'] }) };
+        }
+      };
+    }
+  };
+
+  const translated = await translateWithCodex(['First', 'Second'], {
+    codex,
+    model: 'test-codex',
+    targetLang: 'zh',
+    timeoutMs: 1_000,
+    workingDirectory: '/tmp'
+  });
+
+  assert.deepEqual(translated, ['第一段', '第二段']);
+  assert.deepEqual(calls[0], {
+    type: 'start',
+    options: {
+      workingDirectory: '/tmp',
+      sandboxMode: 'read-only',
+      approvalPolicy: 'never',
+      networkAccessEnabled: false,
+      webSearchMode: 'disabled',
+      skipGitRepoCheck: true,
+      modelReasoningEffort: 'low',
+      model: 'test-codex'
+    }
+  });
+  assert.match(calls[1].prompt, /Translate every input paragraph into Chinese/);
+  assert.deepEqual(calls[1].options.outputSchema, translationOutputSchema(2));
+  assert.equal(calls[1].options.signal.aborted, false);
+  assert.match(buildTranslationPrompt(['Codex token'], 'zh'), /Codex token/);
+});
+
+test('rejects incomplete or invalid Codex translations', async () => {
+  const fakeCodex = finalResponse => ({
+    startThread() {
+      return { async run() { return { finalResponse }; } };
+    }
+  });
+
+  await assert.rejects(
+    translateWithCodex(['First', 'Second'], {
+      codex: fakeCodex(JSON.stringify({ translations: ['第一段'] })),
+      timeoutMs: 1_000
+    }),
+    /Codex 翻译段数不匹配: 1\/2/
+  );
+  await assert.rejects(
+    translateWithCodex(['First'], { codex: fakeCodex('not-json'), timeoutMs: 1_000 }),
+    /Codex 翻译返回了无效 JSON/
   );
 });

@@ -15,6 +15,7 @@ services:
     volumes:
       - ./dist:/app/dist:ro
       - ./cookies.json:/app/cookies.json:ro
+      - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
       # 订阅清单由主项目持有,X_WATCHLIST(.env)给的是宿主绝对路径,挂进容器固定位置
       - ${X_WATCHLIST}:/app/watchlist.json:ro
       - ./data:/app/data
