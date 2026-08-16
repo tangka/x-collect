@@ -36,6 +36,24 @@ interface Tweet {
   url: string;
 }
 
+interface TimelineResult {
+  tweets: Tweet[];
+  navFailed: boolean;
+  timelineResponses: number;
+  responseParseFailures: number;
+  statusLinks: number;
+  searchAttempted: boolean;
+  finalUrl: string;
+  pageTitle: string;
+}
+
+type TimelineFetcher = (
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  page: any,
+  username: string,
+  includeReplies?: boolean
+) => Promise<TimelineResult>;
+
 function normalizeUsername(raw: string): string {
   // Accept "https://x.com/username", "x.com/username", "@username", or plain "username"
   const match = raw.match(/(?:https?:\/\/)?(?:x|twitter)\.com\/([A-Za-z0-9_]+)/);
@@ -189,16 +207,7 @@ async function fetchTimeline(
   page: any,
   username: string,
   includeReplies = false
-): Promise<{
-  tweets: Tweet[];
-  navFailed: boolean;
-  timelineResponses: number;
-  responseParseFailures: number;
-  statusLinks: number;
-  searchAttempted: boolean;
-  finalUrl: string;
-  pageTitle: string;
-}> {
+): Promise<TimelineResult> {
   const tweets: Tweet[] = [];
   const seenIds = new Set<string>();
   const responseTasks = new Set<Promise<void>>();
@@ -338,6 +347,38 @@ async function fetchTimeline(
   };
 }
 
+// X serves the profile's Posts and Replies tabs from different timeline feeds.
+// The Replies feed can contain recent replies while omitting recent main posts,
+// so an account configured with includeReplies must merge both feeds.
+export async function fetchWatchedTimeline(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  page: any,
+  username: string,
+  includeReplies = false,
+  fetcher: TimelineFetcher = fetchTimeline
+): Promise<TimelineResult> {
+  const repliesOrPosts = await fetcher(page, username, includeReplies);
+  if (!includeReplies) return repliesOrPosts;
+
+  const posts = await fetcher(page, username, false);
+  const tweets = new Map<string, Tweet>();
+  for (const tweet of [...repliesOrPosts.tweets, ...posts.tweets]) {
+    if (!tweets.has(tweet.id)) tweets.set(tweet.id, tweet);
+  }
+
+  return {
+    tweets: [...tweets.values()],
+    navFailed: repliesOrPosts.navFailed && posts.navFailed,
+    timelineResponses: repliesOrPosts.timelineResponses + posts.timelineResponses,
+    responseParseFailures:
+      repliesOrPosts.responseParseFailures + posts.responseParseFailures,
+    statusLinks: repliesOrPosts.statusLinks + posts.statusLinks,
+    searchAttempted: repliesOrPosts.searchAttempted || posts.searchAttempted,
+    finalUrl: posts.finalUrl || repliesOrPosts.finalUrl,
+    pageTitle: posts.pageTitle || repliesOrPosts.pageTitle,
+  };
+}
+
 function processUrl(url: string, library: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn("node", [path.join(ROOT, "dist/collect/index.js"), url], {
@@ -415,7 +456,7 @@ async function main() {
 
       let tweets: Tweet[];
       try {
-        const res = await fetchTimeline(page, username, includeReplies);
+        const res = await fetchWatchedTimeline(page, username, includeReplies);
         tweets = res.tweets;
         checked++;
         if (res.navFailed) navFailures++;
@@ -522,4 +563,6 @@ async function main() {
   console.log("\nDone.");
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+if (/monitor[/\\]index/.test(process.argv[1] ?? "")) {
+  main().catch(e => { console.error(e); process.exit(1); });
+}
