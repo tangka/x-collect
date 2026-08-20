@@ -5,6 +5,7 @@ const path = require('node:path');
 const test = require('node:test');
 const {
   buildTranslationPrompt,
+  DEFAULT_CODEX_TRANSLATION_MODEL,
   extract,
   replyToNeedsTranslation,
   translateAndPersistPost,
@@ -161,6 +162,33 @@ test('translates through a locked-down Codex thread with exact structured output
   assert.deepEqual(calls[1].options.outputSchema, translationOutputSchema(2));
   assert.equal(calls[1].options.signal.aborted, false);
   assert.match(buildTranslationPrompt(['Codex token'], 'zh'), /Codex token/);
+});
+
+test('defaults Codex translations to GPT-5.6 Luna', async t => {
+  const previousModel = process.env.X_COLLECT_CODEX_MODEL;
+  delete process.env.X_COLLECT_CODEX_MODEL;
+  t.after(() => {
+    if (previousModel === undefined) delete process.env.X_COLLECT_CODEX_MODEL;
+    else process.env.X_COLLECT_CODEX_MODEL = previousModel;
+  });
+
+  let threadOptions;
+  const codex = {
+    startThread(options) {
+      threadOptions = options;
+      return {
+        async run() {
+          return { finalResponse: JSON.stringify({ translations: ['第一段'] }) };
+        }
+      };
+    }
+  };
+
+  const translated = await translateWithCodex(['First'], { codex, timeoutMs: 1_000 });
+
+  assert.deepEqual(translated, ['第一段']);
+  assert.equal(DEFAULT_CODEX_TRANSLATION_MODEL, 'gpt-5.6-luna');
+  assert.equal(threadOptions.model, DEFAULT_CODEX_TRANSLATION_MODEL);
 });
 
 test('rejects incomplete or invalid Codex translations', async () => {

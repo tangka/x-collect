@@ -8,7 +8,12 @@ import puppeteer, { CookieParam } from "puppeteer-core";
 import { translateWithCodex } from "./codex-translator";
 import { MediaItem, PostData, QuotedPost, ReplyToPost } from "./types";
 
-export { buildTranslationPrompt, translateWithCodex, translationOutputSchema } from "./codex-translator";
+export {
+  buildTranslationPrompt,
+  DEFAULT_CODEX_TRANSLATION_MODEL,
+  translateWithCodex,
+  translationOutputSchema,
+} from "./codex-translator";
 
 // x-collect:X 源采集通道。抓推 → 翻译 → 下媒体 → 写 <LIBRARY>/<YYYY-MM-DD>/<date>_<handle>_<id>/{content.md, post.json, media/}。
 // 手动 collect 与 monitor 都按当天目录合并。

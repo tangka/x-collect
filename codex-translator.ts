@@ -35,6 +35,7 @@ const LANG_NAMES: Record<string, string> = {
 };
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+export const DEFAULT_CODEX_TRANSLATION_MODEL = "gpt-5.6-luna";
 
 function resolveCodexPath(explicitPath?: string): string {
   const configured = explicitPath ?? process.env.X_COLLECT_CODEX_PATH;
@@ -119,8 +120,10 @@ export async function translateWithCodex(
     skipGitRepoCheck: true,
     modelReasoningEffort: "low",
   };
-  const model = options.model ?? process.env.X_COLLECT_CODEX_MODEL;
-  if (model) threadOptions.model = model;
+  const model = options.model?.trim()
+    || process.env.X_COLLECT_CODEX_MODEL?.trim()
+    || DEFAULT_CODEX_TRANSLATION_MODEL;
+  threadOptions.model = model;
 
   const timeoutMs = positiveInteger(
     options.timeoutMs ?? process.env.X_COLLECT_CODEX_TIMEOUT_MS,
