@@ -122,7 +122,7 @@ test('does not call translation for Chinese or already translated parent posts',
   assert.equal(calls, 0);
 });
 
-test('translates through a locked-down Codex thread with exact structured output', async () => {
+test('translates through a locked-down Codex SDK thread with exact structured output', async () => {
   const calls = [];
   const codex = {
     startThread(options) {
@@ -164,7 +164,7 @@ test('translates through a locked-down Codex thread with exact structured output
   assert.match(buildTranslationPrompt(['Codex token'], 'zh'), /Codex token/);
 });
 
-test('defaults Codex translations to GPT-5.6 Luna', async t => {
+test('defaults Codex SDK translations to GPT-5.6 Luna', async t => {
   const previousModel = process.env.X_COLLECT_CODEX_MODEL;
   delete process.env.X_COLLECT_CODEX_MODEL;
   t.after(() => {
@@ -180,7 +180,7 @@ test('defaults Codex translations to GPT-5.6 Luna', async t => {
         async run() {
           return { finalResponse: JSON.stringify({ translations: ['第一段'] }) };
         }
-      };
+      }
     }
   };
 
@@ -191,7 +191,7 @@ test('defaults Codex translations to GPT-5.6 Luna', async t => {
   assert.equal(threadOptions.model, DEFAULT_CODEX_TRANSLATION_MODEL);
 });
 
-test('rejects incomplete or invalid Codex translations', async () => {
+test('rejects incomplete or invalid Codex SDK translations', async () => {
   const fakeCodex = finalResponse => ({
     startThread() {
       return { async run() { return { finalResponse }; } };
@@ -203,11 +203,11 @@ test('rejects incomplete or invalid Codex translations', async () => {
       codex: fakeCodex(JSON.stringify({ translations: ['第一段'] })),
       timeoutMs: 1_000
     }),
-    /Codex 翻译段数不匹配: 1\/2/
+    /Codex SDK 翻译段数不匹配: 1\/2/
   );
   await assert.rejects(
     translateWithCodex(['First'], { codex: fakeCodex('not-json'), timeoutMs: 1_000 }),
-    /Codex 翻译返回了无效 JSON/
+    /Codex SDK 翻译返回了无效 JSON/
   );
 });
 

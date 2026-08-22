@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 本机定时跑 x-collect monitor(给 launchd 调用)。用本机 Chrome,不需要 Docker。
-# .env 提供 X_WATCHLIST / LIBRARY 等采集参数;翻译复用本机 Codex 登录,代理给 curl(图床)和 yt-dlp(视频)用。
+# .env 提供 X_WATCHLIST / LIBRARY 等采集参数;翻译复用本机 Codex SDK 登录,代理给 curl(图床)和 yt-dlp(视频)用。
 set -u
 cd "$(dirname "$0")"
 

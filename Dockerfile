@@ -17,11 +17,12 @@ RUN apt-get update && apt-get install -y \
  && chmod a+rx /usr/local/bin/yt-dlp \
  && rm -rf /var/lib/apt/lists/*
 
-RUN npm install --global @openai/codex@0.145.0
-
 ENV CHROME=/usr/bin/chromium
 
 WORKDIR /app
+
+# Codex SDK 自带与版本匹配的本地运行时；应用代码只调用 SDK，不安装或查找全局 codex 命令。
+RUN npm install --omit=dev --no-save @openai/codex-sdk@0.145.0
 
 COPY dist/        ./dist/
 COPY .env.example ./.env.example

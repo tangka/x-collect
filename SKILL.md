@@ -17,7 +17,11 @@ SKILL_DIR="$HOME/.claude/skills/x-collect"
 [ -d "$SKILL_DIR" ] || SKILL_DIR="$HOME/Code/scripts/x-collect"
 miss=""
 [ -f "$SKILL_DIR/dist/collect/index.js" ] || miss="$miss build(pnpm/npm run build)"
-[ -x "$SKILL_DIR/node_modules/.bin/codex" ] || command -v codex >/dev/null || miss="$miss codex(login required)"
+(
+  cd "$SKILL_DIR"
+  node -e 'import("@openai/codex-sdk").then(({ Codex }) => { new Codex(); }).catch(() => process.exit(1))'
+) || miss="$miss @openai/codex-sdk(runtime)"
+[ -r "$HOME/.codex/auth.json" ] || miss="$miss codex-login"
 command -v uvx >/dev/null || miss="$miss uvx(yt-dlp 下视频用)"
 echo "SKILL_DIR=$SKILL_DIR"
 [ -z "$miss" ] && echo "READY" || echo "NEEDS:$miss"
@@ -25,7 +29,7 @@ echo "SKILL_DIR=$SKILL_DIR"
 
 ## Step 2 — act
 
-**If `NEEDS:`**:先完成本机 Codex 登录；`cd "$SKILL_DIR" && npm install && npm run build`;`brew install uv`。
+**If `NEEDS:`**:先完成本机 Codex 登录；`cd "$SKILL_DIR" && pnpm install && pnpm run build`;`brew install uv`。
 
 **If `READY`**(`$ARGUMENTS` 为 X 链接;需 `http(s)_proxy`,私有视频需 Chrome 登录态):
 
