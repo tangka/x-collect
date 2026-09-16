@@ -4,6 +4,13 @@ import * as path from "path";
 import * as fs from "fs";
 import { spawn } from "child_process";
 import { getXCookies } from "./collect";
+import {
+  accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
+  initializeAccount, readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets, type MonitorSeen,
+} from "./monitor-progress";
+export { accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
+  initializeAccount, readCompletedPostIds, rememberPendingTweets,
+  selectUncollectedTweets, MONITOR_LOOKBACK_MS } from "./monitor-progress";
 
 // Walk up from __dirname until we find .env.example (works for both dev and dist/monitor/)
 function findRoot(dir: string): string {
@@ -81,11 +88,11 @@ function loadWatchlist(): Watchlist {
   return wl;
 }
 
-function loadSeen(): Record<string, string> {
+function loadSeen(): MonitorSeen {
   try { return JSON.parse(fs.readFileSync(SEEN_FILE, "utf8")); } catch { return {}; }
 }
 
-function saveSeen(seen: Record<string, string>): void {
+function saveSeen(seen: MonitorSeen): void {
   fs.mkdirSync(path.dirname(SEEN_FILE), { recursive: true });
   fs.writeFileSync(SEEN_FILE, JSON.stringify(seen, null, 2));
 }
@@ -202,7 +209,7 @@ function tweetsFromStatusLinks(hrefs: string[], username: string): Tweet[] {
   return tweets;
 }
 
-async function fetchTimeline(
+export async function fetchTimeline(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   page: any,
   username: string,
@@ -299,11 +306,8 @@ async function fetchTimeline(
     } catch { /* handled as an explicit timeline failure by the caller */ }
   };
 
-  // If X changed the API response shape again, use status links already
-  // rendered in the profile page before making another request.
-  if (tweets.length === 0) {
-    await collectRenderedStatusLinks();
-  }
+  // Partial API responses are not a complete timeline. Merge rendered links too.
+  await collectRenderedStatusLinks();
 
   // Some X sessions currently render a blank profile timeline while live
   // search still works. Reuse the same authenticated page and collect only
@@ -452,7 +456,7 @@ async function main() {
     for (const account of watchlist.accounts) {
       const { username, includeReplies = false } = account;
       console.log(`\nChecking @${username}${includeReplies ? " (posts + replies)" : ""}...`);
-      const lastSeen = seen[username] ?? "0";
+      const lastSeen = accountWatermark(seen, username);
 
       let tweets: Tweet[];
       try {
@@ -469,7 +473,7 @@ async function main() {
             `statusLinks=${res.statusLinks}, search=${res.searchAttempted ? "yes" : "no"}, ` +
             `url=${res.finalUrl}, title=${JSON.stringify(res.pageTitle)}); watermark preserved`
           );
-          continue;
+          if (!seen._pending?.[username]?.length) continue;
         }
         console.log(
           `  timeline: parsed ${tweets.length} tweet(s) ` +
@@ -487,19 +491,16 @@ async function main() {
 
       // First time seeing this account, or explicit --init: mark as seen, skip processing
       if (initMode || lastSeen === "0") {
-        const maxId = tweets.reduce(
-          (max, t) => BigInt(t.id) > BigInt(max) ? t.id : max,
-          lastSeen
-        );
-        seen[username] = maxId;
+        const maxId = initializeAccount(seen, username, tweets);
         console.log(`  init: marked ${tweets.length} tweet(s) as seen (latest: ${maxId})`);
         continue;
       }
 
-      // Process oldest-first so the seen watermark can advance contiguously.
-      const fresh = tweets
-        .filter(t => BigInt(t.id) > BigInt(lastSeen))
-        .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+      // Revisit recent gaps, but never re-translate successfully saved materials.
+      const candidates = accountCandidates(tweets, seen, username);
+      const completed = readCompletedPostIds(LIBRARY, candidates.map(tweet => tweet.id));
+      const fresh = selectUncollectedTweets(tweets, seen, username, completed);
+      rememberPendingTweets(seen, username, fresh);
 
       if (fresh.length === 0) {
         console.log("  no new tweets");
@@ -541,7 +542,8 @@ async function main() {
       console.log(`\nProcessing ${tweet.url}`);
       const ok = await processWithRetry(tweet.url, dayLibrary);
       if (ok) {
-        if (!blocked) watermark = tweet.id;
+        completePendingTweet(seen, w.username, tweet.id);
+        if (!blocked) watermark = advanceWatermark(watermark, tweet.id);
       } else {
         blocked = true;
         console.error(`  Failed: ${tweet.url} — will retry next run`);

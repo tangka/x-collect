@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 
-const { fetchWatchedTimeline } = require("../dist/monitor/index.js");
+const { fetchTimeline, fetchWatchedTimeline } = require("../dist/monitor/index.js");
 
 function timeline(tweets, overrides = {}) {
   return {
@@ -51,4 +51,35 @@ test("includeReplies merges Replies and Posts timelines without duplicates", asy
   assert.equal(result.responseParseFailures, 1);
   assert.equal(result.statusLinks, 7);
   assert.equal(result.searchAttempted, true);
+});
+
+test("partial API results are merged with rendered status links instead of suppressing DOM recovery", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let responseHandler;
+  let domReads = 0;
+  const page = {
+    on(_event, handler) { responseHandler = handler; },
+    off() {},
+    async goto() {
+      responseHandler({
+        url: () => "https://x.com/i/api/graphql/example/UserTweets",
+        json: async () => ({ tweet_results: { result: {
+          rest_id: "300", core: { user_results: { result: { legacy: { screen_name: "example" } } } },
+        } } }),
+      });
+    },
+    async $$() { return []; },
+    async $$eval() {
+      domReads++;
+      return ["https://x.com/example/status/200", "https://x.com/example/status/300",
+        "https://x.com/other/status/100"];
+    },
+    async title() { return "Example"; },
+    url() { return "https://x.com/example"; },
+  };
+  const result = await fetchTimeline(page, "example");
+  assert.equal(domReads, 1);
+  assert.deepEqual(result.tweets.map(item => item.id), ["300", "200"]);
+  assert.equal(result.timelineResponses, 1);
+  assert.equal(result.searchAttempted, false);
 });
