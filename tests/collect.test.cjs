@@ -68,6 +68,64 @@ test('keeps the parent id when the replied-to post is unavailable', () => {
   assert.equal(result.reply_to, null);
 });
 
+test('preserves parent photo metadata without downloading it as reply media', () => {
+  const root = {
+    current: tweet('200', 'thsottiaux', '@alice Thanks', { in_reply_to_status_id_str: '100' }),
+    conversation: [tweet('100', 'alice', 'Original photo', {
+      extended_entities: { media: [{ type: 'photo', media_url_https: 'https://pbs.twimg.com/media/parent.jpg' }] }
+    })]
+  };
+  const result = extract(root, '200', 'https://x.com/thsottiaux/status/200');
+  assert.deepEqual(result.post.reply_to.media, [{ type: 'photo', source_url: 'https://pbs.twimg.com/media/parent.jpg' }]);
+  assert.deepEqual(result.post.media, []);
+  assert.equal(result.rawMediaUrls.some(item => item.url === 'https://pbs.twimg.com/media/parent.jpg'), false);
+});
+
+test('keeps photo-only parents, including the entities media fallback', async () => {
+  const root = {
+    current: tweet('200', 'thsottiaux', 'Beautiful', { in_reply_to_status_id_str: '100' }),
+    conversation: [tweet('100', 'alice', '', {
+      entities: { media: [{ type: 'photo', media_url_https: 'https://pbs.twimg.com/media/parent.png' }] }
+    })]
+  };
+  const parent = extract(root, '200', 'https://x.com/thsottiaux/status/200').post.reply_to;
+  assert.ok(parent);
+  assert.deepEqual(parent.text_en, []);
+  assert.equal(replyToNeedsTranslation(parent), false);
+  const translated = await translateReplyToPost(parent, async () => { throw new Error('photo-only parent must not be translated'); });
+  assert.deepEqual(translated.media, parent.media);
+});
+
+test('deduplicates and caps safe public parent photos and rejects video or unsafe URLs', () => {
+  const safe = index => ({ type: 'photo', media_url_https: `https://pbs.twimg.com/media/photo${index}.jpg` });
+  const root = {
+    current: tweet('200', 'thsottiaux', 'Thanks', { in_reply_to_status_id_str: '100' }),
+    conversation: [tweet('100', 'alice', 'Original', {
+      extended_entities: { media: [
+        { type: 'video', media_url_https: 'https://pbs.twimg.com/media/video.jpg' },
+        { type: 'photo', media_url_https: 'https://untrusted.example/photo.jpg' },
+        { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/a.jpg?secret=1' },
+        { type: 'photo', media_url_https: 'http://pbs.twimg.com/media/a.jpg' },
+        { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/../a.jpg' },
+        { type: 'photo', media_url_https: 42 },
+        safe(1), safe(1), safe(2), safe(3), safe(4), safe(5)
+      ] }
+    })]
+  };
+  const parent = extract(root, '200', 'https://x.com/thsottiaux/status/200').post.reply_to;
+  assert.deepEqual(parent.media, [1, 2, 3, 4].map(index => ({ type: 'photo', source_url: safe(index).media_url_https })));
+});
+
+test('does not invent a usable parent for empty text and non-photo media', () => {
+  const root = {
+    current: tweet('200', 'thsottiaux', 'Thanks', { in_reply_to_status_id_str: '100' }),
+    conversation: [tweet('100', 'alice', '', {
+      extended_entities: { media: [{ type: 'video', media_url_https: 'https://pbs.twimg.com/media/video.jpg' }] }
+    })]
+  };
+  assert.equal(extract(root, '200', 'https://x.com/thsottiaux/status/200').post.reply_to, null);
+});
+
 test('translates the replied-to post independently from the reply body', async () => {
   const replyTo = {
     tweet_id: '100',
@@ -76,7 +134,8 @@ test('translates the replied-to post independently from the reply body', async (
     author: { name: 'Alice', handle: '@alice' },
     text_en: ['Original context', 'Second paragraph'],
     text_zh: [],
-    source_lang: 'en'
+    source_lang: 'en',
+    media: [{ type: 'photo', source_url: 'https://pbs.twimg.com/media/translated.jpg' }]
   };
   const calls = [];
 
@@ -89,6 +148,7 @@ test('translates the replied-to post independently from the reply body', async (
   assert.deepEqual(calls, [['Original context', 'Second paragraph']]);
   assert.deepEqual(translated.text_en, replyTo.text_en);
   assert.deepEqual(translated.text_zh, ['原帖上下文', '第二段']);
+  assert.deepEqual(translated.media, replyTo.media);
   assert.equal(replyToNeedsTranslation(translated), false);
 });
 

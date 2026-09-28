@@ -466,7 +466,7 @@ interface Extracted {
 }
 
 // X 的回复对象本身带直接父帖 id；TweetDetail 通常还会把父帖对象放在同一响应中。
-// 这里只保留展示原文所需字段，避免把整份 GraphQL 响应写进素材库。
+// 这里只保留展示原文和原帖图片所需字段，避免把整份 GraphQL 响应写进素材库。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost | null {
   const node = deepFind(rootJson, tweetId);
@@ -478,7 +478,16 @@ export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost 
   const handle = String(user.screen_name ?? "").trim().replace(/^@/, "");
   const article = extractArticle(articleResult(source));
   const text = article?.text_en ?? toParagraphs(tweetText(source));
-  if (!handle || text.length === 0) return null;
+  const parentMedia: unknown = legacy.extended_entities?.media ?? legacy.entities?.media ?? [];
+  const photoUrls = Array.isArray(parentMedia)
+    ? parentMedia.filter(item => item?.type === "photo")
+      .map(item => item.media_url_https)
+      .filter((url): url is string => typeof url === "string"
+        && /^https:\/\/pbs\.twimg\.com\/media\/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)$/.test(url))
+    : [];
+  const media = [...new Set(photoUrls)].slice(0, 4)
+    .map(source_url => ({ type: "photo" as const, source_url }));
+  if (!handle || (text.length === 0 && media.length === 0)) return null;
   return {
     tweet_id: String(source.rest_id ?? tweetId),
     url: `https://x.com/${handle}/status/${source.rest_id ?? tweetId}`,
@@ -490,6 +499,7 @@ export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost 
     text_en: text,
     text_zh: [],
     source_lang: String(legacy.lang ?? ""),
+    ...(media.length ? { media } : {}),
   };
 }
 

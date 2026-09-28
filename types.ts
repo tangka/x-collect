@@ -21,6 +21,8 @@ export interface ReplyToPost {
   text_en: string[];     // 被回复帖的原文；不混入当前回复正文
   text_zh: string[];     // 被回复帖译文，逐段与 text_en 对齐
   source_lang?: string;
+  // 仅保留原帖的公开图片地址；不假装已下载到回复素材的 media/。
+  media?: { type: "photo"; source_url: string }[];
 }
 
 export interface PostData {
