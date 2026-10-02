@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
+const { syncBuiltinESMExports } = require('node:module');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -249,6 +251,29 @@ test('defaults Codex SDK translations to GPT-5.6 Luna', async t => {
   assert.deepEqual(translated, ['第一段']);
   assert.equal(DEFAULT_CODEX_TRANSLATION_MODEL, 'gpt-5.6-luna');
   assert.equal(threadOptions.model, DEFAULT_CODEX_TRANSLATION_MODEL);
+});
+
+test('uses the configured translation CLI and restores the bundled default when removed', async t => {
+  const previous = process.env.X_COLLECT_CODEX_CLI_PATH;
+  const commands = [];
+  const mock = t.mock.method(childProcess, 'spawn', command => {
+    commands.push(command);
+    throw new Error('offline CLI selection probe');
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.X_COLLECT_CODEX_CLI_PATH;
+    else process.env.X_COLLECT_CODEX_CLI_PATH = previous;
+  });
+  for (const value of [undefined, '  /fixtures/current-codex  ', '', undefined]) {
+    if (value === undefined) delete process.env.X_COLLECT_CODEX_CLI_PATH;
+    else process.env.X_COLLECT_CODEX_CLI_PATH = value;
+    await assert.rejects(translateWithCodex(['First'], { timeoutMs: 1_000 }), /offline CLI selection probe/);
+    assert.equal(commands.at(-1), value?.trim() || commands[0]);
+  }
+  assert.notEqual(commands[0], '/fixtures/current-codex');
 });
 
 test('rejects incomplete or invalid Codex SDK translations', async () => {

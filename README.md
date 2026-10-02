@@ -23,7 +23,7 @@ node dist/backfill-replies/index.js "/path/to/素材库" thsottiaux
 若 X GraphQL 持续限流，可显式追加 `--public-fallback`。该模式只把公开帖子 ID 发送给 `api.fxtwitter.com`，不发送 X Cookie；仅用于历史补录，日常新帖仍由 X 原始响应采集。
 
 ## 装
-- 翻译使用官方 `@openai/codex-sdk`，调用方式与重置雷达一致：`new Codex()` → `startThread()` → `run()`，默认模型为 `gpt-5.6-luna`。可用 `X_COLLECT_CODEX_MODEL` 临时覆盖模型，`X_COLLECT_CODEX_TIMEOUT_MS` 调整单次超时。
+- 翻译使用官方 `@openai/codex-sdk`：`new Codex()` → `startThread()` → `run()`，默认模型为 `gpt-5.6-luna`。可用 `X_COLLECT_CODEX_MODEL` 临时覆盖模型，`X_COLLECT_CODEX_TIMEOUT_MS` 调整单次超时；`X_COLLECT_CODEX_CLI_PATH` 指定现用 Codex CLI，不设置时沿用 SDK 内置 CLI。
 - 业务代码不再查找或直接调用系统 `codex` 命令，也不要求 `OPENAI_API_KEY`；SDK 复用本机 `~/.codex/auth.json` 登录态，并自行使用包内固定版本的运行时。Docker 模式只读挂载该登录文件，不把它复制进镜像或仓库。
 - `npm install && npm run build`(ncc 打包到 dist/{collect,monitor,export-cookies}/)。
 - 视频下载用 `uvx yt-dlp`;需 `http(s)_proxy`,私有视频需 Chrome 登录 X。

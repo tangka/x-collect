@@ -90,7 +90,9 @@ export async function translateWithCodex(
   if (!codex) {
     // Keep the ESM-only SDK as a runtime import when ncc emits the CommonJS collector bundle.
     const { Codex } = await import(/* webpackIgnore: true */ "@openai/codex-sdk");
-    codex = new Codex();
+    codex = new Codex({
+      codexPathOverride: process.env.X_COLLECT_CODEX_CLI_PATH?.trim() || undefined,
+    });
   }
 
   const model = options.model?.trim()
