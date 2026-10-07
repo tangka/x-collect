@@ -1,7 +1,58 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const childProcess = require("node:child_process");
+const { EventEmitter } = require("node:events");
 
-const { fetchTimeline, fetchWatchedTimeline } = require("../dist/monitor/index.js");
+const { fetchTimeline, fetchWatchedTimeline, processWithRetry,
+  rememberPendingTweets, accountCandidates, completePendingTweet } = require("../dist/monitor/index.js");
+
+function mockCollectExits(t, codes) {
+  let attempts = 0;
+  t.mock.method(childProcess, "spawn", () => {
+    const child = new EventEmitter();
+    const code = codes[attempts++];
+    queueMicrotask(() => child.emit("close", code));
+    return child;
+  });
+  t.mock.method(console, "error", () => {});
+  return () => attempts;
+}
+
+test("unavailable exit stops only this round and keeps the post recoverable", async t => {
+  const attempts = mockCollectExits(t, [3, 0]);
+  const post = { id: "200", url: "https://x.com/example/status/200" };
+  const seen = { example: "199" };
+  rememberPendingTweets(seen, "example", [post]);
+  assert.equal(await processWithRetry(post.url, "/unused"), false);
+  assert.equal(attempts(), 1);
+  assert.deepEqual(accountCandidates([], seen, "example"), [post]);
+  assert.equal(seen.example, "199");
+  assert.equal(await processWithRetry(post.url, "/unused"), true);
+  assert.equal(attempts(), 2);
+  completePendingTweet(seen, "example", post.id);
+  assert.deepEqual(accountCandidates([], seen, "example"), []);
+});
+
+test("ordinary exit failures retain four attempts and the original backoff", async t => {
+  for (const code of [1, null]) {
+    await t.test(`exit ${code}`, async t => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const attempts = mockCollectExits(t, [code, code, code, code]);
+      const result = processWithRetry("https://x.com/example/status/200", "/unused");
+      await new Promise(setImmediate);
+      assert.equal(attempts(), 1);
+      for (const [index, delay] of [5000, 15000, 30000].entries()) {
+        t.mock.timers.tick(delay - 1);
+        await new Promise(setImmediate);
+        assert.equal(attempts(), index + 1);
+        t.mock.timers.tick(1);
+        await new Promise(setImmediate);
+        assert.equal(attempts(), index + 2);
+      }
+      assert.equal(await result, false);
+    });
+  }
+});
 
 function timeline(tweets, overrides = {}) {
   return {

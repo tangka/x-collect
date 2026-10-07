@@ -4,6 +4,8 @@ import * as path from "path";
 import * as fs from "fs";
 import { spawn } from "child_process";
 import { getXCookies } from "./collect";
+import { TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
+export { TweetUnavailableError } from "./tweet-json-fetcher";
 import {
   accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
   initializeAccount, readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets, type MonitorSeen,
@@ -390,9 +392,11 @@ function processUrl(url: string, library: string): Promise<void> {
       stdio: "inherit",
       env: { ...process.env, LIBRARY: library },
     });
-    child.on("close", code =>
-      code === 0 ? resolve() : reject(new Error(`exit ${code}`))
-    );
+    child.on("close", code => {
+      if (code === 0) resolve();
+      else reject(code === TWEET_UNAVAILABLE_EXIT_CODE
+        ? new TweetUnavailableError("X目标帖子不可用") : new Error(`exit ${code}`));
+    });
   });
 }
 
@@ -403,12 +407,16 @@ const THROTTLE_MS = 4000;                        // pause between tweets to ease
 // x.com intermittently drops connections (ERR_CONNECTION_CLOSED / nav timeout),
 // especially under the burst of requests this monitor generates. Retry with
 // backoff so a transient failure doesn't permanently drop a tweet.
-async function processWithRetry(url: string, library: string): Promise<boolean> {
+export async function processWithRetry(url: string, library: string, run = processUrl): Promise<boolean> {
   for (let attempt = 0; attempt <= PROCESS_RETRIES; attempt++) {
     try {
-      await processUrl(url, library);
+      await run(url, library);
       return true;
     } catch (e) {
+      if (e instanceof TweetUnavailableError) {
+        console.error("  X目标帖子不可用；本轮不重复尝试，下一轮再检查");
+        return false;
+      }
       if (attempt < PROCESS_RETRIES) {
         const wait = RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)];
         console.error(`  attempt ${attempt + 1} failed (${e}); retrying in ${wait / 1000}s`);

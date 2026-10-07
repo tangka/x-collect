@@ -6,10 +6,10 @@ import * as os from "os";
 import * as path from "path";
 import puppeteer, { CookieParam } from "puppeteer-core";
 import { translateWithCodex } from "./codex-translator";
-import { captureTweetJson } from "./tweet-json-fetcher";
+import { captureTweetJson, TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
 import { MediaItem, PostData, QuotedPost, ReplyToPost } from "./types";
 
-export { captureTweetJson } from "./tweet-json-fetcher";
+export { captureTweetJson, TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
 export {
   buildTranslationPrompt,
   DEFAULT_CODEX_TRANSLATION_MODEL,
@@ -879,5 +879,5 @@ if (/collect[/\\]index/.test(process.argv[1] ?? "")) {
     console.error("用法: node collect.js <x.com 推文 URL>");
     process.exit(1);
   }
-  collect(url).catch(e => { console.error(e); process.exit(1); });
+  collect(url).catch(e => { console.error(e); process.exit(e instanceof TweetUnavailableError ? TWEET_UNAVAILABLE_EXIT_CODE : 1); });
 }

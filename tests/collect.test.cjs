@@ -8,6 +8,7 @@ const test = require('node:test');
 const {
   buildTranslationPrompt,
   captureTweetJson,
+  TweetUnavailableError,
   DEFAULT_CODEX_TRANSLATION_MODEL,
   extract,
   replyToNeedsTranslation,
@@ -118,6 +119,39 @@ test('detail capture waits for an in-flight JSON response after the polling wind
   resolveJson(target);
   assert.deepEqual(await result, target);
   assert.equal(page.detached, true);
+});
+
+test('only a verified target unavailable result gets the non-retryable error', async t => {
+  const entry = (id, type) => ({ entryId: `tweet-${id}`, content: {
+    itemContent: { tweet_results: { result: { __typename: type } } },
+  } });
+  const byId = id => `https://x.com/i/api/graphql/TweetResultByRestId?variables=${encodeURIComponent(JSON.stringify({ tweetId: id }))}`;
+  const cases = [
+    { name: 'target tombstone', json: { entries: [entry('200', 'TweetTombstone')] }, unavailable: true },
+    { name: 'target unavailable', json: { entries: [entry('200', 'TweetUnavailable')] }, unavailable: true },
+    { name: 'other comment tombstone', json: { entries: [entry('201', 'TweetTombstone')] }, unavailable: false },
+    { name: 'bound result by id', json: { data: { tweetResult: { result: { __typename: 'TweetUnavailable' } } } }, url: byId('200'), unavailable: true },
+    { name: 'different result by id', json: { data: { tweetResult: { result: { __typename: 'TweetUnavailable' } } } }, url: byId('201'), unavailable: false },
+    { name: 'unbound result by id', json: { data: { tweetResult: { result: { __typename: 'TweetUnavailable' } } } }, url: 'https://x.com/i/api/graphql/TweetResultByRestId', unavailable: false },
+    { name: 'HTTP failure stays retryable', json: { entries: [entry('200', 'TweetTombstone')] }, status: 429, unavailable: false },
+  ];
+  for (const item of cases) {
+    await t.test(item.name, async t => {
+      const response = detailResponse(item.status || 200, item.json);
+      if (item.url) response.url = () => item.url;
+      const { error } = await finishDetailCapture(t, detailPage([response]));
+      assert.ok(error instanceof Error);
+      assert.equal(error instanceof TweetUnavailableError, item.unavailable);
+    });
+  }
+  await t.test('real target data wins after its unavailable response', async t => {
+    const target = { targetId: '200' };
+    const page = detailPage([
+      detailResponse(200, { entries: [entry('200', 'TweetTombstone')] }),
+      detailResponse(200, () => new Promise(resolve => setTimeout(() => resolve(target), 1500))),
+    ]);
+    assert.deepEqual((await finishDetailCapture(t, page)).value, target);
+  });
 });
 
 function tweet(id, handle, text, overrides = {}) {
