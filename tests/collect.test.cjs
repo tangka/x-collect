@@ -7,6 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const {
   buildTranslationPrompt,
+  captureTweetJson,
   DEFAULT_CODEX_TRANSLATION_MODEL,
   extract,
   replyToNeedsTranslation,
@@ -15,6 +16,109 @@ const {
   translateReplyToPost,
   translationOutputSchema,
 } = require('../dist/collect/index.js');
+
+function detailResponse(status, json, operation = 'TweetDetail') {
+  return {
+    url: () => `https://x.com/i/api/graphql/${operation}?token=QUERY_SECRET`,
+    status: () => status,
+    json: typeof json === 'function' ? json : async () => json,
+  };
+}
+
+function detailPage(responses, options = {}) {
+  let listener;
+  let detached = false;
+  return {
+    on(event, handler) { assert.equal(event, 'response'); listener = handler; },
+    off(event, handler) { assert.equal(event, 'response'); assert.equal(handler, listener); detached = true; },
+    url: () => options.location || 'https://x.com/test/status/200?token=PAGE_SECRET',
+    async goto(url, settings) {
+      assert.deepEqual(settings, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      for (const response of responses) listener(response);
+      if (options.error) throw options.error;
+      return { status: () => options.status || 200 };
+    },
+    get detached() { return detached; },
+  };
+}
+
+const findDetailTarget = (json, id) => json?.targetId === id ? json : null;
+
+async function finishDetailCapture(t, page) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const result = captureTweetJson(page, 'https://x.com/test/status/200', findDetailTarget)
+    .then(value => ({ value }), error => ({ error }));
+  for (let i = 0; i < 22; i++) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(500);
+  }
+  return result;
+}
+
+test('detail capture accepts valid data after navigation, HTTP and JSON failures', async t => {
+  const target = { targetId: '200', errors: [{ code: 88, message: 'BODY_SECRET' }] };
+  const page = detailPage([
+    detailResponse(429, { errors: [{ code: 88 }] }),
+    detailResponse(403, async () => { throw new Error('JSON_SECRET'); }),
+    detailResponse(200, () => new Promise(resolve => setTimeout(() => resolve(target), 1500)), 'TweetResultByRestId'),
+  ], { error: new Error('net::ERR_CONNECTION_RESET https://x.com/?token=NAV_SECRET') });
+  const result = await finishDetailCapture(t, page);
+  assert.deepEqual(result.value, target);
+  assert.equal(page.detached, true);
+});
+
+test('detail capture preserves safe reasons for every failure class', async t => {
+  const cases = [
+    { name: 'no detail response', responses: [detailResponse(200, {}, 'UserTweets')], expected: /no_detail_response/ },
+    { name: 'HTTP and X errors', responses: [detailResponse(403, { errors: [{ code: 179, message: 'BODY_SECRET' }] }), detailResponse(429, { errors: [{ code: 88 }] })], expected: /HTTP=403,X_codes=\[179\],target=missing;TweetDetail:HTTP=429,X_codes=\[88\]/ },
+    { name: 'invalid JSON', responses: [detailResponse(200, async () => { throw new Error('JSON_SECRET'); })], expected: /HTTP=200,invalid_json/ },
+    { name: 'different target', responses: [detailResponse(200, { targetId: '201', text: 'BODY_SECRET' })], expected: /HTTP=200,X_codes=\[\],target=missing/ },
+    { name: 'navigation failure', responses: [], options: { error: new Error('net::ERR_CONNECTION_RESET NAV_SECRET') }, expected: /navigation_error=net::ERR_CONNECTION_RESET/ },
+    { name: 'navigation timeout', responses: [], options: { error: Object.assign(new Error('NAV_SECRET'), { name: 'TimeoutError' }) }, expected: /navigation_error=TimeoutError/ },
+    { name: 'login page', responses: [], options: { status: 401, location: 'https://x.com/i/flow/login?token=PAGE_SECRET' }, expected: /navigation_HTTP=401,navigation_error=none,page=login/ },
+  ];
+  for (const item of cases) {
+    await t.test(item.name, async t => {
+      const page = detailPage(item.responses, item.options);
+      const { error } = await finishDetailCapture(t, page);
+      assert.ok(error instanceof Error);
+      assert.match(error.message, item.expected);
+      assert.doesNotMatch(error.message, /SECRET|https:\/\/|token=|BODY_SECRET/);
+      assert.equal(page.detached, true);
+    });
+  }
+});
+
+test('detail capture does not leak diagnostics between requests', async t => {
+  const target = { targetId: '200' };
+  const success = detailPage([detailResponse(200, target)]);
+  assert.deepEqual(await captureTweetJson(success, 'https://x.com/test/status/200', findDetailTarget), target);
+  const failure = detailPage([]);
+  const { error } = await finishDetailCapture(t, failure);
+  assert.match(error.message, /no_detail_response/);
+  assert.doesNotMatch(error.message, /target=found/);
+  assert.equal(success.detached, true);
+  assert.equal(failure.detached, true);
+});
+
+test('detail capture waits for an in-flight JSON response after the polling window', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let resolveJson;
+  const json = new Promise(resolve => { resolveJson = resolve; });
+  const page = detailPage([detailResponse(200, () => json)]);
+  let settled = false;
+  const result = captureTweetJson(page, 'https://x.com/test/status/200', findDetailTarget)
+    .finally(() => { settled = true; });
+  for (let i = 0; i < 22; i++) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(500);
+  }
+  assert.equal(settled, false);
+  const target = { targetId: '200' };
+  resolveJson(target);
+  assert.deepEqual(await result, target);
+  assert.equal(page.detached, true);
+});
 
 function tweet(id, handle, text, overrides = {}) {
   return {

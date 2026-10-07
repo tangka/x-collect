@@ -6,8 +6,10 @@ import * as os from "os";
 import * as path from "path";
 import puppeteer, { CookieParam } from "puppeteer-core";
 import { translateWithCodex } from "./codex-translator";
+import { captureTweetJson } from "./tweet-json-fetcher";
 import { MediaItem, PostData, QuotedPost, ReplyToPost } from "./types";
 
+export { captureTweetJson } from "./tweet-json-fetcher";
 export {
   buildTranslationPrompt,
   DEFAULT_CODEX_TRANSLATION_MODEL,
@@ -416,31 +418,13 @@ export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox"] });
   return {
     async fetch(url: string): Promise<unknown> {
-      const tweetId = url.match(/status\/(\d+)/)?.[1];
       const page = await browser.newPage();
       await page.setViewport({ width: 1280, height: 900 });
       for (const cookie of cookies) { try { await page.setCookie(cookie); } catch { /* skip */ } }
 
-      let data: unknown = null;
-      const responseTasks = new Set<Promise<void>>();
-      const handler = (response: { url(): string; json(): Promise<unknown> }) => {
-        const responseUrl = response.url();
-        if (!responseUrl.includes("TweetDetail") && !responseUrl.includes("TweetResultByRestId")) return;
-        const task = response.json().then(json => {
-          if (!data && (!tweetId || deepFind(json, tweetId))) data = json;
-        }).catch(() => {});
-        responseTasks.add(task);
-        void task.finally(() => responseTasks.delete(task));
-      };
-      page.on("response", handler);
       try {
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
-        for (let i = 0; i < 20 && !data; i++) await new Promise(resolve => setTimeout(resolve, 500));
-        if (responseTasks.size > 0) await Promise.allSettled([...responseTasks]);
-        if (!data) throw new Error("没截获到 GraphQL 数据(登录态/限流?)");
-        return data;
+        return await captureTweetJson(page, url, deepFind);
       } finally {
-        page.off("response", handler);
         await page.close().catch(() => {});
       }
     },
