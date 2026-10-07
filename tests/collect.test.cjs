@@ -5,18 +5,91 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const Database = require('better-sqlite3');
 const {
   buildTranslationPrompt,
   captureTweetJson,
   TweetUnavailableError,
   DEFAULT_CODEX_TRANSLATION_MODEL,
   extract,
+  getXCookies,
   replyToNeedsTranslation,
   translateAndPersistPost,
   translateWithCodex,
   translateReplyToPost,
   translationOutputSchema,
 } = require('../dist/collect/index.js');
+
+function mockCookieRead(t) {
+  const exists = fs.existsSync;
+  const mocks = [
+    t.mock.method(fs, 'existsSync', file => path.basename(file) === 'cookies.json' ? false : exists(file)),
+    t.mock.method(childProcess, 'execSync', () => Buffer.from('fixture-password')),
+  ];
+  syncBuiltinESMExports();
+  t.after(() => {
+    for (const mock of mocks) mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+function cookieFixture(t, value, withTable = true) {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'x-collect-cookie-fixture-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const file = path.join(folder, 'Cookies');
+  const db = new Database(file);
+  if (withTable) {
+    db.exec('CREATE TABLE cookies (name, encrypted_value, host_key, path, is_secure, is_httponly, samesite)');
+    db.prepare('INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('fixture', Buffer.from(value), 'x.com', '/', 1, 1, 2);
+  }
+  db.close();
+  return file;
+}
+
+test('overlapping cookie reads keep private snapshots and clean up only their own files', t => {
+  const fixtures = [cookieFixture(t, 'first'), cookieFixture(t, 'second')];
+  const copy = fs.copyFileSync;
+  const snapshots = [];
+  mockCookieRead(t);
+  t.mock.method(fs, 'copyFileSync', (_source, target) => {
+    const index = snapshots.length;
+    const folder = path.dirname(target);
+    assert.match(path.basename(folder), /^x-collect-cookies-/);
+    assert.equal(fs.statSync(folder).mode & 0o777, 0o700);
+    snapshots.push(target);
+    copy(fixtures[index], target);
+    if (index === 0) {
+      assert.equal(getXCookies()[0].value, 'second');
+      assert.equal(fs.existsSync(snapshots[1]), false);
+      assert.equal(fs.existsSync(snapshots[0]), true);
+    }
+  });
+  assert.equal(getXCookies()[0].value, 'first');
+  assert.equal(new Set(snapshots).size, 2);
+  for (const file of snapshots) assert.equal(fs.existsSync(path.dirname(file)), false);
+  for (const file of fixtures) assert.equal(fs.existsSync(file), true);
+});
+
+test('cookie snapshots are removed after copy, open or query failures', async t => {
+  for (const stage of ['copy', 'open', 'query']) {
+    await t.test(stage, t => {
+      const fixture = cookieFixture(t, 'fixture', stage !== 'query');
+      const copy = fs.copyFileSync;
+      let snapshot;
+      mockCookieRead(t);
+      t.mock.method(fs, 'copyFileSync', (_source, target) => {
+        snapshot = target;
+        assert.match(path.basename(path.dirname(target)), /^x-collect-cookies-/);
+        if (stage === 'copy') throw new Error('fixture copy failure');
+        if (stage !== 'open') copy(fixture, target);
+      });
+      assert.throws(() => getXCookies(), /fixture .* failure|unable to open database file|no such table/);
+      assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+      assert.equal(fs.existsSync(fixture), true);
+    });
+  }
+});
 
 function detailResponse(status, json, operation = 'TweetDetail') {
   return {

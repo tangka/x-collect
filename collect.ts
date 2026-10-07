@@ -64,24 +64,32 @@ export function getXCookies(): CookieParam[] {
       return text || dec.toString("utf8");
     } catch { return ""; }
   }
-  const tmp = "/tmp/_chrome_cookies_collect.db";
-  fs.copyFileSync(COOKIES_DB, tmp);
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const Database = require("better-sqlite3") as typeof import("better-sqlite3");
-  const db = new Database(tmp, { readonly: true });
-  const rows = db.prepare(`
-    SELECT name, encrypted_value, host_key, path, is_secure, is_httponly, samesite
-    FROM cookies WHERE host_key LIKE '%.x.com' OR host_key = 'x.com'
-      OR host_key LIKE '%.twitter.com' OR host_key = 'twitter.com'`).all() as any[];
-  db.close();
-  const ss: Record<number | string, "Strict" | "Lax" | "None"> = { "-1": "None", 0: "None", 1: "Lax", 2: "Strict" };
-  return rows
-    .map((r: any) => ({
-      name: r.name, value: decrypt(r.encrypted_value), domain: r.host_key,
-      path: r.path || "/", httpOnly: Boolean(r.is_httponly), secure: Boolean(r.is_secure),
-      sameSite: ss[r.samesite] ?? "None",
-    } as CookieParam))
-    .filter((c: CookieParam) => c.value && c.name);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "x-collect-cookies-"));
+  try {
+    const tmp = path.join(tmpDir, "Cookies");
+    fs.copyFileSync(COOKIES_DB, tmp);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const Database = require("better-sqlite3") as typeof import("better-sqlite3");
+    const db = new Database(tmp, { readonly: true });
+    try {
+      const rows = db.prepare(`
+        SELECT name, encrypted_value, host_key, path, is_secure, is_httponly, samesite
+        FROM cookies WHERE host_key LIKE '%.x.com' OR host_key = 'x.com'
+          OR host_key LIKE '%.twitter.com' OR host_key = 'twitter.com'`).all() as any[];
+      const ss: Record<number | string, "Strict" | "Lax" | "None"> = { "-1": "None", 0: "None", 1: "Lax", 2: "Strict" };
+      return rows
+        .map((r: any) => ({
+          name: r.name, value: decrypt(r.encrypted_value), domain: r.host_key,
+          path: r.path || "/", httpOnly: Boolean(r.is_httponly), secure: Boolean(r.is_secure),
+          sameSite: ss[r.samesite] ?? "None",
+        } as CookieParam))
+        .filter((c: CookieParam) => c.value && c.name);
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 // ---------- 工具 ----------
