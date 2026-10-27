@@ -8,16 +8,36 @@ export interface MediaItem {
   source_url?: string;   // 图片原始 URL(视频走 yt-dlp,无此字段)
 }
 
+export interface ReferenceAuthor {
+  name: string;
+  handle: string;
+  avatar_source_url?: string; // 原作者的公开头像来源，不继承引用者/回复者头像
+  avatar?: string;            // 实际下载后才写入，相对当前 post.json 的路径
+}
+
+export interface ReferenceMediaItem {
+  type: MediaItem["type"];
+  source_url?: string;
+  file?: string; // 仅在当前素材目录中已成功下载时存在
+}
+
 export interface QuotedPost {
-  author: string;        // @handle
+  author: string;        // 保留旧 @handle 字符串兼容
+  author_info?: ReferenceAuthor;
+  tweet_id?: string;
+  url?: string;
+  created_at?: string;
   text_en: string[];
+  text_zh?: string[];
+  source_lang?: string;
+  media?: ReferenceMediaItem[];
 }
 
 export interface ReplyToPost {
   tweet_id: string;      // 直接回复目标的状态 id
   url: string;
   created_at: string;
-  author: { name: string; handle: string };
+  author: ReferenceAuthor;
   text_en: string[];     // 被回复帖的原文；不混入当前回复正文
   text_zh: string[];     // 被回复帖译文，逐段与 text_en 对齐
   source_lang?: string;

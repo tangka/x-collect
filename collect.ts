@@ -8,6 +8,7 @@ import puppeteer, { CookieParam } from "puppeteer-core";
 import { translateWithCodex } from "./codex-translator";
 import { captureTweetJson, TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
 import { MediaItem, PostData, QuotedPost, ReplyToPost } from "./types";
+import { referenceAuthor, extractQuotedPost, downloadQuotedMedia } from "./referenced-post";
 
 export { captureTweetJson, TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
 export {
@@ -95,9 +96,11 @@ export function getXCookies(): CookieParam[] {
 // ---------- 工具 ----------
 
 // 用 curl 下载:它认 http(s)_proxy(国内 pbs.twimg.com 直连被墙,必须走代理),-L 跟跳转。
-function download(url: string, dest: string): void {
-  const r = spawnSync("curl", ["-sL", "--max-time", "60", url, "-o", dest], { stdio: "ignore" });
-  if (r.status !== 0 || !fs.existsSync(dest) || fs.statSync(dest).size === 0) {
+function download(url: string, dest: string, maxBytes?: number): void {
+  const r = spawnSync("curl", ["-fsL", "--max-time", "60",
+    ...(maxBytes ? ["--max-filesize", String(maxBytes)] : []), url, "-o", dest], { stdio: "ignore" });
+  if (r.status !== 0 || !fs.existsSync(dest) || fs.statSync(dest).size === 0
+    || (maxBytes !== undefined && fs.statSync(dest).size > maxBytes)) {
     throw new Error(`下载失败:${url}`);
   }
 }
@@ -465,9 +468,7 @@ export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost 
   if (!node) return null;
   const source = unwrap(node);
   const legacy = source?.legacy ?? {};
-  const userResult = source?.core?.user_results?.result;
-  const user = userResult?.core ?? userResult?.legacy ?? {};
-  const handle = String(user.screen_name ?? "").trim().replace(/^@/, "");
+  const author = referenceAuthor(source?.core?.user_results?.result);
   const article = extractArticle(articleResult(source));
   const text = article?.text_en ?? toParagraphs(tweetText(source));
   const parentMedia: unknown = legacy.extended_entities?.media ?? legacy.entities?.media ?? [];
@@ -479,15 +480,12 @@ export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost 
     : [];
   const media = [...new Set(photoUrls)].slice(0, 4)
     .map(source_url => ({ type: "photo" as const, source_url }));
-  if (!handle || (text.length === 0 && media.length === 0)) return null;
+  if (!author || (text.length === 0 && media.length === 0)) return null;
   return {
     tweet_id: String(source.rest_id ?? tweetId),
-    url: `https://x.com/${handle}/status/${source.rest_id ?? tweetId}`,
+    url: `https://x.com/${author.handle.slice(1)}/status/${source.rest_id ?? tweetId}`,
     created_at: String(legacy.created_at ?? ""),
-    author: {
-      name: String(user.name ?? handle),
-      handle: `@${handle}`,
-    },
+    author,
     text_en: text,
     text_zh: [],
     source_lang: String(legacy.lang ?? ""),
@@ -528,12 +526,12 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
     : null;
 
   // 引用推
-  const qResult = src.quoted_status_result?.result ?? node.quoted_status_result?.result;
+  const qResult = src.quoted_status_result?.result;
   let quoted: QuotedPost | null = null;
   if (qResult) {
     const q = unwrap(qResult);
-    const qUser = q.core?.user_results?.result?.core ?? {};
-    quoted = { author: "@" + (qUser.screen_name ?? ""), text_en: toParagraphs(tweetText(q)) };
+    const quotedArticle = extractArticle(articleResult(q));
+    quoted = extractQuotedPost(q, quotedArticle?.text_en ?? toParagraphs(tweetText(q)), quotedArticle?.media);
   }
 
   // 媒体:图记 url 待下;视频/GIF 标记走 yt-dlp
@@ -659,7 +657,9 @@ ${post.reply_to ? `## 回复的原帖（原文）${post.reply_to.author.handle}\
 ## 译文
 
 ${translatedBody}
-${post.quoted ? `\n## 引用推 ${post.quoted.author}\n\n${post.quoted.text_en.join("\n\n")}\n` : ""}${
+${post.quoted ? `\n## 引用推 ${post.quoted.author}\n\n${post.quoted.text_en.join("\n\n")}\n${
+    post.quoted.text_zh?.length ? `\n### 引用推译文\n\n${post.quoted.text_zh.join("\n\n")}\n` : ""}${
+    post.quoted.media?.length ? `\n### 引用推媒体\n\n${post.quoted.media.map(item => `- ${item.type}: ${item.file || item.source_url || "暂不可用"}`).join("\n")}\n` : ""}` : ""}${
     post.media.length ? `\n## 媒体\n\n${post.media.map(m => `- ${m.type}: ${m.file}`).join("\n")}\n` : ""
   }`;
   fs.writeFileSync(path.join(folder, "content.md"), md);
@@ -717,7 +717,7 @@ function isSameTargetLang(sourceLang: string | undefined, targetLang: string, pa
   return hanCount >= 20;
 }
 
-export function replyToNeedsTranslation(replyTo: ReplyToPost | null | undefined): boolean {
+export function replyToNeedsTranslation(replyTo: ReplyToPost | QuotedPost | null | undefined): boolean {
   if (!replyTo || !Array.isArray(replyTo.text_en) || replyTo.text_en.length === 0) return false;
   const translated = Array.isArray(replyTo.text_zh) ? replyTo.text_zh : [];
   if (
@@ -767,24 +767,28 @@ export async function translateAndPersistPost(
 ): Promise<void> {
   const bodyNeedsTranslation = postBodyNeedsTranslation(post);
   const parentNeedsTranslation = replyToNeedsTranslation(post.reply_to);
+  const quoteNeedsTranslation = replyToNeedsTranslation(post.quoted);
   const alreadyTranslated = hasCompleteTranslation(post.text_en, post.text_zh)
-    || Boolean(post.reply_to && hasCompleteTranslation(post.reply_to.text_en, post.reply_to.text_zh));
-  const translationRequired = bodyNeedsTranslation || parentNeedsTranslation || alreadyTranslated;
+    || Boolean(post.reply_to && hasCompleteTranslation(post.reply_to.text_en, post.reply_to.text_zh))
+    || Boolean(post.quoted && hasCompleteTranslation(post.quoted.text_en, post.quoted.text_zh || []));
+  const needsTranslation = bodyNeedsTranslation || parentNeedsTranslation || quoteNeedsTranslation;
+  const translationRequired = needsTranslation || alreadyTranslated;
 
   post.translation = {
-    status: translationRequired && (bodyNeedsTranslation || parentNeedsTranslation) ? "pending" : (translationRequired ? "complete" : "not_required"),
+    status: needsTranslation ? "pending" : (translationRequired ? "complete" : "not_required"),
     target_lang: TARGET_LANG,
-    ...(bodyNeedsTranslation || parentNeedsTranslation ? { attempted_at: new Date().toISOString() } : {}),
+    ...(needsTranslation ? { attempted_at: new Date().toISOString() } : {}),
   };
   writePostFiles(post, folder);
 
-  if (!bodyNeedsTranslation && !parentNeedsTranslation) return;
+  if (!needsTranslation) return;
 
   try {
     if (bodyNeedsTranslation) post.text_zh = await translateParagraphs(post.text_en);
     if (parentNeedsTranslation && post.reply_to) {
       post.reply_to = await translateReplyToPost(post.reply_to, translateParagraphs);
     }
+    if (quoteNeedsTranslation && post.quoted) post.quoted.text_zh = await translateParagraphs(post.quoted.text_en);
     post.translation = {
       status: "complete",
       target_lang: TARGET_LANG,
@@ -825,6 +829,7 @@ export async function collect(url: string): Promise<string> {
   const replyToParagraphs = replyToNeedsTranslation(post.reply_to) ? post.reply_to!.text_en.length : 0;
   console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);
   console.log(`翻译回复原帖 ${replyToParagraphs} 段...`);
+  console.log(`翻译引用原帖 ${replyToNeedsTranslation(post.quoted) ? post.quoted!.text_en.length : 0} 段...`);
   await translateAndPersistPost(post, folder);
 
   // 下图片 + 头像
@@ -834,6 +839,7 @@ export async function collect(url: string): Promise<string> {
     const src = avatar ? u.replace(/_normal\./, "_400x400.") : u;
     try { download(src, dest); } catch { /* 跳过单张失败 */ }
   }
+  downloadQuotedMedia(post.quoted, folder, download, MAX_VIDEO_BYTES);
 
   // 下视频(yt-dlp,自动跟随转推/合并 HLS)
   if (hasVideo) {
