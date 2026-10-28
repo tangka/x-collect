@@ -50,7 +50,7 @@ export interface PostData {
   url: string;
   created_at: string;
   author: { name: string; handle: string; avatar: string };
-  text_en: string[];     // 原文段落(已去 t.co;长推取 note_tweet 全文;转推取原推/Article 全文)
+  text_en: string[];     // 原文段落(保留链接并按来源展开短链;长推取 note_tweet 全文;转推取原推/Article 全文)
   text_zh: string[];     // 译文,逐段与 text_en 对齐
   content_md?: string[]; // 可选 Markdown 正文块,用于 Article 把图片/代码块插回原位置
   cover_text_zh?: string[]; // 可选封面摘要,避免长文撑坏 x-cover

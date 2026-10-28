@@ -9,6 +9,7 @@ import { translateWithCodex } from "./codex-translator";
 import { captureTweetJson, TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
 import { MediaItem, PostData, QuotedPost, ReplyToPost } from "./types";
 import { referenceAuthor, extractQuotedPost, downloadQuotedMedia } from "./referenced-post";
+import { tweetParagraphs } from "./post-text";
 
 export { captureTweetJson, TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
 export {
@@ -231,24 +232,9 @@ function deepFind(obj: any, tweetId: string): any {
   return null;
 }
 
-function toParagraphs(fullText: string): string[] {
-  return fullText
-    .replace(/https:\/\/t\.co\/\S+/g, "")
-    .trim()
-    .split(/\n\n+/)
-    .map(s => s.replace(/\n/g, " ").trim())
-    .filter(Boolean);
-}
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function unwrap(result: any): any {
   return result?.tweet ?? result;
-}
-
-// 长推优先 note_tweet 全文,否则 legacy.full_text(短推)
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function tweetText(tw: any): string {
-  return tw?.note_tweet?.note_tweet_results?.result?.text ?? tw?.legacy?.full_text ?? "";
 }
 
 interface RawMediaDownload {
@@ -470,7 +456,7 @@ export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost 
   const legacy = source?.legacy ?? {};
   const author = referenceAuthor(source?.core?.user_results?.result);
   const article = extractArticle(articleResult(source));
-  const text = article?.text_en ?? toParagraphs(tweetText(source));
+  const text = tweetParagraphs(source, article?.text_en);
   const parentMedia: unknown = legacy.extended_entities?.media ?? legacy.entities?.media ?? [];
   const photoUrls = Array.isArray(parentMedia)
     ? parentMedia.filter(item => item?.type === "photo")
@@ -520,7 +506,7 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
 
   const legacy = src.legacy ?? {};
   const article = extractArticle(articleResult(src));
-  const text_en = article?.text_en ?? toParagraphs(tweetText(src));
+  const text_en = tweetParagraphs(src, article?.text_en);
   const replyToTweetId = legacy.in_reply_to_status_id_str
     ? String(legacy.in_reply_to_status_id_str)
     : null;
@@ -531,7 +517,7 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
   if (qResult) {
     const q = unwrap(qResult);
     const quotedArticle = extractArticle(articleResult(q));
-    quoted = extractQuotedPost(q, quotedArticle?.text_en ?? toParagraphs(tweetText(q)), quotedArticle?.media);
+    quoted = extractQuotedPost(q, tweetParagraphs(q, quotedArticle?.text_en), quotedArticle?.media);
   }
 
   // 媒体:图记 url 待下;视频/GIF 标记走 yt-dlp
