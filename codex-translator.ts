@@ -29,7 +29,7 @@ const LANG_NAMES: Record<string, string> = {
   ar: "Arabic",
 };
 
-const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_TIMEOUT_MS = 600_000;
 export const DEFAULT_CODEX_TRANSLATION_MODEL = "gpt-5.6-luna";
 
 function positiveInteger(value: unknown, fallback: number): number {
