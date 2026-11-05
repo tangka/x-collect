@@ -4,7 +4,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import puppeteer, { CookieParam } from "puppeteer-core";
+import puppeteer, { CookieParam, HTTPRequest } from "puppeteer-core";
 import { captureTweetJson } from "./tweet-json-fetcher";
 import { deepFind, extractReplyToPost } from "./tweet-extract";
 import { ReplyToPost } from "./types";
@@ -81,6 +81,14 @@ export interface TweetJsonFetcher {
   close(): Promise<void>;
 }
 
+function handlePageRequest(request: HTTPRequest): void {
+  if (request.isInterceptResolutionHandled()) return;
+  const blocked = ["image", "media", "font"].includes(request.resourceType());
+  void (blocked ? request.abort("blockedbyclient") : request.continue()).catch(() => {
+    // Closing the page after the target response also cancels outstanding requests.
+  });
+}
+
 export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
   const cookies = getXCookies();
   console.log(`注入 ${cookies.length} 个 x.com cookie`);
@@ -88,12 +96,14 @@ export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
   return {
     async fetch(url: string): Promise<unknown> {
       const page = await browser.newPage();
-      await page.setViewport({ width: 1280, height: 900 });
-      for (const cookie of cookies) { try { await page.setCookie(cookie); } catch { /* skip */ } }
-
       try {
+        await page.setViewport({ width: 1280, height: 900 });
+        for (const cookie of cookies) { try { await page.setCookie(cookie); } catch { /* skip */ } }
+        page.on("request", handlePageRequest);
+        await page.setRequestInterception(true);
         return await captureTweetJson(page, url, deepFind);
       } finally {
+        page.off("request", handlePageRequest);
         await page.close().catch(() => {});
       }
     },

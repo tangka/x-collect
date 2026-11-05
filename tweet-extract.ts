@@ -213,6 +213,14 @@ export function extractReplyToPost(rootJson: any, tweetId: string): ReplyToPost 
   };
 }
 
+export function extractQuotedTarget(rootJson: unknown, tweetId: string): QuotedPost | null {
+  const node = deepFind(rootJson, tweetId);
+  if (!node) return null;
+  const source = unwrap(node);
+  const article = extractArticle(articleResult(source));
+  return extractQuotedPost(source, tweetParagraphs(source, article?.text_en), article?.media);
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function extract(rootJson: any, tweetId: string, url: string): Extracted {
   const node = deepFind(rootJson, tweetId);
@@ -273,7 +281,8 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
     tweet_id: src.rest_id ?? node.rest_id ?? tweetId,
     url,
     created_at: legacy.created_at ?? "",
-    author: { name: user.name ?? "", handle: "@" + (user.screen_name ?? ""), avatar: "media/avatar.jpg" },
+    author: { name: user.name ?? "", handle: "@" + (user.screen_name ?? ""), avatar: "media/avatar.jpg",
+      ...(avatarUrl ? { avatar_source_url: avatarUrl } : {}) },
     text_en,
     text_zh: [],
     content_md: article?.content_md,
@@ -289,6 +298,7 @@ export function extract(rootJson: any, tweetId: string, url: string): Extracted 
     is_reply: Boolean(replyToTweetId),
     reply_to_tweet_id: replyToTweetId,
     reply_to: replyToTweetId ? extractReplyToPost(rootJson, replyToTweetId) : null,
+    quoted_tweet_id: String(legacy.quoted_status_id_str ?? quoted?.tweet_id ?? "") || null,
     quoted,
     media,
     target_lang: TARGET_LANG,

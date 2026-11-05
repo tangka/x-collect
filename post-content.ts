@@ -1,8 +1,10 @@
 import "dotenv/config";
 import * as fs from "fs";
 import * as path from "path";
-import { PostData, QuotedPost, ReplyToPost } from "./types";
+import { randomUUID } from "crypto";
+import { PostData, QuotedPost, ReferenceMediaItem, ReplyToPost } from "./types";
 import { translateWithCodex } from "./codex-translator";
+import { acquireFileLock } from "./post-lock";
 
 export const TARGET_LANG = process.env.TARGET_LANG ?? "zh";
 
@@ -51,15 +53,103 @@ ${post.quoted ? `\n## 引用推 ${post.quoted.author}\n\n${post.quoted.text_en.j
     post.quoted.media?.length ? `\n### 引用推媒体\n\n${post.quoted.media.map(item => `- ${item.type}: ${item.file || item.source_url || "暂不可用"}`).join("\n")}\n` : ""}` : ""}${
     post.media.length ? `\n## 媒体\n\n${post.media.map(m => `- ${m.type}: ${m.file}`).join("\n")}\n` : ""
   }`;
-  fs.writeFileSync(path.join(folder, "content.md"), md);
+  writeAtomic(path.join(folder, "content.md"), md);
 }
 
-export function writePostFiles(post: PostData, folder: string): void {
+function writeAtomic(file: string, content: string): void {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o644;
+  try {
+    fs.writeFileSync(temporary, content, { flag: "wx", mode });
+    fs.chmodSync(temporary, mode);
+    fs.renameSync(temporary, file);
+  } finally {
+    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+  }
+}
+
+export function preserveContextReference<T extends ReplyToPost | QuotedPost>(existing: T | null, fresh: T): T {
+  if (!existing || !existing.tweet_id || existing.tweet_id !== fresh.tweet_id) return fresh;
+  const oldMedia = existing.media as ReferenceMediaItem[] | undefined;
+  const media = fresh.media === undefined ? oldMedia : fresh.media.map(item => {
+    const previous = oldMedia?.find(old => old.type === item.type && old.source_url && old.source_url === item.source_url);
+    return { ...item, ...(previous?.file ? { file: previous.file } : {}) };
+  });
+  const oldAuthor = typeof existing.author === "string" ? (existing as QuotedPost).author_info : existing.author;
+  let freshAuthor = typeof fresh.author === "string" ? (fresh as QuotedPost).author_info : fresh.author;
+  if (freshAuthor && oldAuthor?.handle === freshAuthor.handle && !freshAuthor.avatar_source_url && oldAuthor.avatar_source_url) {
+    freshAuthor = { ...freshAuthor, avatar_source_url: oldAuthor.avatar_source_url };
+  }
+  const author = freshAuthor && { ...freshAuthor,
+    ...(oldAuthor?.avatar_source_url && oldAuthor.avatar_source_url === freshAuthor.avatar_source_url && oldAuthor.avatar
+      ? { avatar: oldAuthor.avatar } : {}) };
+  const sameText = JSON.stringify(existing.text_en) === JSON.stringify(fresh.text_en);
+  return { ...fresh, media,
+    ...(sameText && hasCompleteTranslation(existing.text_en, existing.text_zh || []) ? { text_zh: existing.text_zh } : {}),
+    ...(typeof fresh.author === "string" ? { author_info: author } : { author }),
+  } as T;
+}
+
+export type ContextFields = Pick<PostData, "reply_to_tweet_id" | "reply_to" | "quoted_tweet_id" | "quoted" | "context_repair">;
+
+export function validTweetId(value: unknown): value is string {
+  return typeof value === "string" && /^\d{1,20}$/.test(value);
+}
+
+export function contextFields(post: PostData): ContextFields {
+  return { reply_to_tweet_id: post.reply_to_tweet_id, reply_to: post.reply_to,
+    quoted_tweet_id: post.quoted_tweet_id, quoted: post.quoted, context_repair: post.context_repair };
+}
+
+function preserveLatestContext(incoming: PostData, latest: PostData): ContextFields {
+  const firstId = (...values: unknown[]) => values.find(validTweetId) as string | undefined;
+  const replyId = firstId(latest.reply_to_tweet_id, latest.reply_to?.tweet_id,
+    incoming.reply_to_tweet_id, incoming.reply_to?.tweet_id);
+  const quoteId = firstId(latest.quoted_tweet_id, latest.quoted?.tweet_id,
+    incoming.quoted_tweet_id, incoming.quoted?.tweet_id);
+  const matching = <T extends ReplyToPost | QuotedPost>(current: T | null, fresh: T | null, id?: string): T | null => {
+    if (id && current?.tweet_id === id) return current;
+    if (id && fresh?.tweet_id === id) return fresh;
+    return current && !current.tweet_id ? current : fresh && !fresh.tweet_id ? fresh : null;
+  };
+  const reply = matching(latest.reply_to, incoming.reply_to, replyId);
+  const quote = matching(latest.quoted, incoming.quoted, quoteId);
+  return { reply_to_tweet_id: replyId || null, reply_to: reply,
+    quoted_tweet_id: quoteId || null,
+    quoted: quote && incoming.quoted
+      ? { ...preserveContextReference(incoming.quoted, quote), text_zh: quote.text_zh } : quote,
+    context_repair: latest.context_repair ?? incoming.context_repair };
+}
+
+export function writePostFiles(post: PostData, folder: string, options: {
+  preserveContext?: boolean;
+  contextOnly?: boolean;
+  expectedContext?: PostData;
+} = {}): PostData | null {
   const postPath = path.join(folder, "post.json");
-  const tempPath = path.join(folder, `.post.json.${process.pid}.tmp`);
-  fs.writeFileSync(tempPath, `${JSON.stringify(post, null, 2)}\n`);
-  fs.renameSync(tempPath, postPath);
-  writeContentMd(post, folder);
+  const lockFile = path.join(folder, ".post-write.lock");
+  const deadline = Date.now() + 2000;
+  let unlock = acquireFileLock(lockFile);
+  while (!unlock && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    unlock = acquireFileLock(lockFile);
+  }
+  if (!unlock) throw new Error("素材短写锁忙；未覆盖已有内容");
+  try {
+    const latest = fs.existsSync(postPath) ? JSON.parse(fs.readFileSync(postPath, "utf8")) as PostData : null;
+    if (latest && latest.tweet_id !== post.tweet_id) throw new Error("素材 ID 已变化；拒绝覆盖");
+    let merged = post;
+    if (options.contextOnly) {
+      if (!latest || !options.expectedContext
+        || JSON.stringify(contextFields(latest)) !== JSON.stringify(contextFields(options.expectedContext))) return null;
+      merged = { ...latest, ...contextFields(post) };
+    } else if (options.preserveContext && latest) {
+      merged = { ...post, ...preserveLatestContext(post, latest) };
+    }
+    writeAtomic(postPath, `${JSON.stringify(merged, null, 2)}\n`);
+    writeContentMd(merged, folder);
+    return merged;
+  } finally { unlock(); }
 }
 
 export function isSameTargetLang(sourceLang: string | undefined, targetLang: string, paragraphs: string[]): boolean {
@@ -121,13 +211,14 @@ export async function translateAndPersistPost(
   post: PostData,
   folder: string,
   translateParagraphs: (paragraphs: string[]) => Promise<string[]> = translate,
+  options: { bodyOnly?: boolean } = {},
 ): Promise<void> {
   const bodyNeedsTranslation = postBodyNeedsTranslation(post);
-  const parentNeedsTranslation = replyToNeedsTranslation(post.reply_to);
-  const quoteNeedsTranslation = replyToNeedsTranslation(post.quoted);
+  const parentNeedsTranslation = !options.bodyOnly && replyToNeedsTranslation(post.reply_to);
+  const quoteNeedsTranslation = !options.bodyOnly && replyToNeedsTranslation(post.quoted);
   const alreadyTranslated = hasCompleteTranslation(post.text_en, post.text_zh)
-    || Boolean(post.reply_to && hasCompleteTranslation(post.reply_to.text_en, post.reply_to.text_zh))
-    || Boolean(post.quoted && hasCompleteTranslation(post.quoted.text_en, post.quoted.text_zh || []));
+    || (!options.bodyOnly && (Boolean(post.reply_to && hasCompleteTranslation(post.reply_to.text_en, post.reply_to.text_zh))
+      || Boolean(post.quoted && hasCompleteTranslation(post.quoted.text_en, post.quoted.text_zh || []))));
   const needsTranslation = bodyNeedsTranslation || parentNeedsTranslation || quoteNeedsTranslation;
   const translationRequired = needsTranslation || alreadyTranslated;
 
@@ -136,7 +227,7 @@ export async function translateAndPersistPost(
     target_lang: TARGET_LANG,
     ...(needsTranslation ? { attempted_at: new Date().toISOString() } : {}),
   };
-  writePostFiles(post, folder);
+  writePostFiles(post, folder, { preserveContext: options.bodyOnly });
 
   if (!needsTranslation) return;
 
@@ -151,7 +242,7 @@ export async function translateAndPersistPost(
       target_lang: TARGET_LANG,
       attempted_at: new Date().toISOString(),
     };
-    writePostFiles(post, folder);
+    writePostFiles(post, folder, { preserveContext: options.bodyOnly });
   } catch (error) {
     post.translation = {
       status: "pending",
@@ -159,7 +250,7 @@ export async function translateAndPersistPost(
       attempted_at: new Date().toISOString(),
       error: translationErrorMessage(error),
     };
-    writePostFiles(post, folder);
+    writePostFiles(post, folder, { preserveContext: options.bodyOnly });
     throw error;
   }
 }

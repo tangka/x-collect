@@ -8,8 +8,9 @@ import { TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json
 import { PostData } from "./types";
 import { downloadQuotedMedia } from "./referenced-post";
 import { extract } from "./tweet-extract";
-import { getXCookies, fetchTweetJson, fetchReplyToPost } from "./tweet-fetch-client";
-import { postBodyNeedsTranslation, replyToNeedsTranslation, translateAndPersistPost, writePostFiles } from "./post-content";
+import { getXCookies, createTweetJsonFetcher } from "./tweet-fetch-client";
+import { postBodyNeedsTranslation, translateAndPersistPost, writePostFiles } from "./post-content";
+import { repairContextBatch } from "./context-repair";
 
 export { extract, extractReplyToPost } from "./tweet-extract";
 export { getXCookies, createTweetJsonFetcher, fetchTweetJson, fetchReplyToPost, TweetJsonFetcher } from "./tweet-fetch-client";
@@ -243,77 +244,76 @@ export async function collect(url: string): Promise<string> {
   const tweetId = url.match(/status\/(\d+)/)?.[1];
   if (!tweetId) throw new Error("URL 里没有 status/<id>");
 
-  console.log("抓取推文...");
-  const json = await fetchTweetJson(url);
-  const { post, hasVideo, rawMediaUrls } = extract(json, tweetId, url);
+  let fetcher: Awaited<ReturnType<typeof createTweetJsonFetcher>> | undefined;
+  try {
+    console.log("抓取推文...");
+    fetcher = await createTweetJsonFetcher();
+    const json = await fetcher.fetch(url);
+    const { post, hasVideo, rawMediaUrls } = extract(json, tweetId, url);
 
-  if (post.reply_to_tweet_id && !post.reply_to) {
-    console.log("抓取回复原帖...");
+    const folder = resolveFolder(post);
+    const shouldTranslate = postBodyNeedsTranslation(post);
+    console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);
+    await translateAndPersistPost(post, folder, undefined, { bodyOnly: true });
+
+    // 下图片 + 头像
+    for (const { url: u, file, avatar } of rawMediaUrls) {
+      if (!u) continue;
+      const dest = path.join(folder, file);
+      const src = avatar ? u.replace(/_normal\./, "_400x400.") : u;
+      try { download(src, dest); } catch { /* 跳过单张失败 */ }
+    }
+    downloadQuotedMedia(post.quoted, folder, download, MAX_VIDEO_BYTES);
+
+    // 下视频(yt-dlp,自动跟随转推/合并 HLS)
+    if (hasVideo) {
+      console.log("yt-dlp 下载视频...");
+      const base = ytdlpBase();
+      const cookieFile = writeYtdlpCookies(getXCookies(), folder);
+      const shouldDownload = shouldDownloadVideo(base, cookieFile, url);
+      const r = shouldDownload
+        ? spawnSync(base[0], [
+          ...base.slice(1),
+          "--cookies", cookieFile,
+          ...ytdlpProxyArgs(),
+          "--max-filesize", String(MAX_VIDEO_BYTES),
+          "--no-progress", "--no-playlist", "--merge-output-format", "mp4", "-f", "bv*+ba/best",
+          "-o", path.join(folder, "media/video.%(ext)s"), url,
+        ], { stdio: "inherit" })
+        : { status: 1, error: undefined };
+      try { fs.unlinkSync(cookieFile); } catch { /* ignore */ }
+      if (r.error) {
+        console.warn(`yt-dlp 启动失败:${r.error.message}; PATH=${process.env.PATH ?? ""}`);
+      }
+      const videoFile = path.join(folder, "media/video.mp4");
+      const downloaded = r.status === 0 && fs.existsSync(videoFile);
+      if (downloaded && fs.statSync(videoFile).size > MAX_VIDEO_BYTES) {
+        console.warn(`视频实际大小 ${formatBytes(fs.statSync(videoFile).size)},超过上限 ${formatBytes(MAX_VIDEO_BYTES)},删除并跳过`);
+        cleanupVideoFiles(folder);
+      }
+      if (r.status !== 0 || !fs.existsSync(videoFile)) {
+        post.media = post.media.filter(m => m.type !== "video" && m.type !== "animated_gif");
+        cleanupVideoFiles(folder);
+        console.warn("视频下载失败或超过大小上限,已跳过本地视频并从 post.json media 中移除");
+      }
+    }
+
+    writePostFiles(post, folder, { preserveContext: true });
+
     try {
-      post.reply_to = await fetchReplyToPost(post.reply_to_tweet_id);
-    } catch (error) {
-      console.warn(`   原帖暂不可用: ${error}`);
-    }
+      const repaired = await repairContextBatch({ root: LIBRARY_ROOT, postIds: [post.tweet_id], limit: 1, fetcher });
+      console.log(`上下文补齐: ${JSON.stringify(repaired)}`);
+    } catch (error) { console.warn(`正文已保存，上下文留待后续补齐: ${error}`); }
+
+    console.log(`\n✅ 采集完成:${folder}`);
+    const imageCount = post.media.filter(m => m.type === "photo" || m.type === "article_cover" || m.type === "article_image").length;
+    console.log(`   content.md / post.json / media/(图 ${imageCount}${hasVideo ? " + 视频" : ""})`);
+
+    renderCover(folder);
+    return folder;
+  } finally {
+    if (fetcher) await fetcher.close();
   }
-
-  const folder = resolveFolder(post);
-  const shouldTranslate = postBodyNeedsTranslation(post);
-  const replyToParagraphs = replyToNeedsTranslation(post.reply_to) ? post.reply_to!.text_en.length : 0;
-  console.log(`翻译 ${shouldTranslate ? post.text_en.length : 0} 段...`);
-  console.log(`翻译回复原帖 ${replyToParagraphs} 段...`);
-  console.log(`翻译引用原帖 ${replyToNeedsTranslation(post.quoted) ? post.quoted!.text_en.length : 0} 段...`);
-  await translateAndPersistPost(post, folder);
-
-  // 下图片 + 头像
-  for (const { url: u, file, avatar } of rawMediaUrls) {
-    if (!u) continue;
-    const dest = path.join(folder, file);
-    const src = avatar ? u.replace(/_normal\./, "_400x400.") : u;
-    try { download(src, dest); } catch { /* 跳过单张失败 */ }
-  }
-  downloadQuotedMedia(post.quoted, folder, download, MAX_VIDEO_BYTES);
-
-  // 下视频(yt-dlp,自动跟随转推/合并 HLS)
-  if (hasVideo) {
-    console.log("yt-dlp 下载视频...");
-    const base = ytdlpBase();
-    const cookieFile = writeYtdlpCookies(getXCookies(), folder);
-    const shouldDownload = shouldDownloadVideo(base, cookieFile, url);
-    const r = shouldDownload
-      ? spawnSync(base[0], [
-        ...base.slice(1),
-        "--cookies", cookieFile,
-        ...ytdlpProxyArgs(),
-        "--max-filesize", String(MAX_VIDEO_BYTES),
-        "--no-progress", "--no-playlist", "--merge-output-format", "mp4", "-f", "bv*+ba/best",
-        "-o", path.join(folder, "media/video.%(ext)s"), url,
-      ], { stdio: "inherit" })
-      : { status: 1, error: undefined };
-    try { fs.unlinkSync(cookieFile); } catch { /* ignore */ }
-    if (r.error) {
-      console.warn(`yt-dlp 启动失败:${r.error.message}; PATH=${process.env.PATH ?? ""}`);
-    }
-    const videoFile = path.join(folder, "media/video.mp4");
-    const downloaded = r.status === 0 && fs.existsSync(videoFile);
-    if (downloaded && fs.statSync(videoFile).size > MAX_VIDEO_BYTES) {
-      console.warn(`视频实际大小 ${formatBytes(fs.statSync(videoFile).size)},超过上限 ${formatBytes(MAX_VIDEO_BYTES)},删除并跳过`);
-      cleanupVideoFiles(folder);
-    }
-    if (r.status !== 0 || !fs.existsSync(videoFile)) {
-      post.media = post.media.filter(m => m.type !== "video" && m.type !== "animated_gif");
-      cleanupVideoFiles(folder);
-      console.warn("视频下载失败或超过大小上限,已跳过本地视频并从 post.json media 中移除");
-    }
-  }
-
-  writePostFiles(post, folder);
-
-  console.log(`\n✅ 采集完成:${folder}`);
-  const imageCount = post.media.filter(m => m.type === "photo" || m.type === "article_cover" || m.type === "article_image").length;
-  console.log(`   content.md / post.json / media/(图 ${imageCount}${hasVideo ? " + 视频" : ""})`);
-
-  renderCover(folder);
-  return folder;
 }
 
 // 注意:不用 `require.main === module`——collect.ts 既被 monitor import、又经 ncc 单独打包成

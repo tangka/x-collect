@@ -45,11 +45,19 @@ export interface ReplyToPost {
   media?: { type: "photo"; source_url: string }[];
 }
 
+export interface ContextRepairState {
+  status: "pending" | "unavailable" | "complete";
+  attempts: number;
+  attempted_at: string;
+  next_retry_at?: string;
+  error?: string;
+}
+
 export interface PostData {
   tweet_id: string;      // URL 里的状态 id(文件夹后缀,跨 skill 复用的 key)
   url: string;
   created_at: string;
-  author: { name: string; handle: string; avatar: string };
+  author: { name: string; handle: string; avatar: string; avatar_source_url?: string };
   text_en: string[];     // 原文段落(保留链接并按来源展开短链;长推取 note_tweet 全文;转推取原推/Article 全文)
   text_zh: string[];     // 译文,逐段与 text_en 对齐
   content_md?: string[]; // 可选 Markdown 正文块,用于 Article 把图片/代码块插回原位置
@@ -61,6 +69,8 @@ export interface PostData {
   reply_to_tweet_id: string | null; // 即使原帖不可访问也保留直接父帖 id
   reply_to: ReplyToPost | null;     // 原帖删除/私密/受限时为空
   quoted: QuotedPost | null;
+  quoted_tweet_id?: string | null; // 即使引用目标暂不可访问，也保留关系
+  context_repair?: Partial<Record<"reply" | "quote" | "relations", ContextRepairState>>;
   media: MediaItem[];
   target_lang: string;
   translation?: {

@@ -4,6 +4,7 @@ import * as path from "path";
 import * as fs from "fs";
 import { spawn } from "child_process";
 import { getXCookies } from "./collect";
+import { repairContextBatch } from "./context-repair";
 import { TweetUnavailableError, TWEET_UNAVAILABLE_EXIT_CODE } from "./tweet-json-fetcher";
 export { TweetUnavailableError } from "./tweet-json-fetcher";
 import {
@@ -570,6 +571,13 @@ async function main() {
     process.exitCode = 1;
   }
 
+  if (!initMode && fs.existsSync(LIBRARY)) {
+    try {
+      const repaired = await repairContextBatch({ root: LIBRARY, limit: 8, recentDays: 10,
+        handles: watchlist.accounts.map(account => account.username) });
+      console.log(`Context repair: ${JSON.stringify(repaired)}`);
+    } catch (error) { console.error(`Context repair deferred: ${error}`); }
+  }
   console.log("\nDone.");
 }
 
