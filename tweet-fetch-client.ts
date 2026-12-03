@@ -9,6 +9,7 @@ import { captureTweetJson } from "./tweet-json-fetcher";
 import { deepFind, extractReplyToPost } from "./tweet-extract";
 import { ReplyToPost } from "./types";
 import { readExplicitXCookies } from "./x-cookie-session";
+import { assertXCooldown, attachXTraffic } from "./x-round-traffic";
 
 // Existing authenticated Chrome fetch path, shared by collection and context backfill.
 
@@ -28,6 +29,7 @@ const COOKIES_DB =
 // ---------- cookie(macOS Chrome 解密 / 或 cookies.json)----------
 
 export function getXCookies(): CookieParam[] {
+  assertXCooldown();
   if (process.env.X_COOKIES_FILE !== undefined) return readExplicitXCookies(process.env.X_COOKIES_FILE);
   const cookiesJson = path.join(ROOT, "cookies.json");
   if (fs.existsSync(cookiesJson)) {
@@ -97,8 +99,11 @@ export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox"] });
   return {
     async fetch(url: string): Promise<unknown> {
+      assertXCooldown();
       const page = await browser.newPage();
+      let detachTraffic: (() => void) | undefined;
       try {
+        detachTraffic = attachXTraffic(page);
         await page.setViewport({ width: 1280, height: 900 });
         for (const cookie of cookies) { try { await page.setCookie(cookie); } catch { /* skip */ } }
         page.on("request", handlePageRequest);
@@ -107,6 +112,7 @@ export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
       } finally {
         page.off("request", handlePageRequest);
         await page.close().catch(() => {});
+        detachTraffic?.();
       }
     },
     close: () => browser.close(),

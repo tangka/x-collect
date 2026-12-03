@@ -68,7 +68,7 @@ function matchesOperation(rawUrl: string, route: Route): boolean {
 
 // One navigation, one deadline. The ready signal is real posts, not
 // DOMContentLoaded: a usable timeline can arrive before Chrome finishes navigating.
-async function readFeed(page: Page, username: string, includeReplies: boolean, route: Route): Promise<TimelineResult> {
+export async function readFeed(page: Page, username: string, includeReplies: boolean, route: Route): Promise<TimelineResult> {
   const target = locationFor(username, route, includeReplies);
   const ids = new Set<string>();
   let lastAddition = 0, settled = false;

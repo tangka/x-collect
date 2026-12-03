@@ -1,0 +1,259 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import puppeteer from "puppeteer-core";
+import { getXCookies, handlePageRequest } from "./tweet-fetch-client";
+import { fetchWatchedTimeline, readFeed } from "./monitor-timeline";
+import { assertXCooldown, attachXTraffic, XCooldownError } from "./x-round-traffic";
+import {
+  accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
+  readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets,
+  type MonitorSeen,
+} from "./monitor-progress";
+
+type ReceiptStatus = "complete" | "partial" | "rate_limited" | "auth_required";
+interface Receipt {
+  runId: string;
+  handle: string;
+  startedAt: string;
+  finishedAt: string;
+  baseline: string;
+  status: ReceiptStatus;
+  coverageComplete: boolean;
+  observedPostIds: string[];
+  completedPostIds: string[];
+  pendingCount: number;
+  retryNotBefore?: number;
+}
+
+function absoluteEnv(name: string): string {
+  const value = process.env[name];
+  if (!value || !path.isAbsolute(value) || /[\0\r\n]/.test(value)) throw new Error(`invalid ${name}`);
+  return value;
+}
+
+function writePrivateJson(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = path.join(path.dirname(file), `.radar-${randomUUID()}.json`);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temporary, "wx", 0o600);
+    fs.writeFileSync(fd, JSON.stringify(value) + "\n");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temporary, file);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    try { fs.unlinkSync(temporary); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+}
+
+function readSeen(file: string): MonitorSeen {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    if (!fs.fstatSync(fd).isFile()) throw new Error("invalid seen file");
+    const state: unknown = JSON.parse(fs.readFileSync(fd, "utf8"));
+    if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("invalid seen state");
+    const seen = state as MonitorSeen;
+    for (const name of ["_pending", "_initializedBefore"] as const) {
+      const value = seen[name];
+      if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
+        throw new Error("invalid seen metadata");
+      }
+    }
+    return seen;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    // Never reinterpret an unreadable/corrupt state as a new account.
+    throw new Error("existing source progress unreadable; no initialization performed");
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+function readAccount(file: string): { username: string; includeReplies: boolean } {
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { accounts?: unknown[] };
+  if (!Array.isArray(raw?.accounts) || raw.accounts.length !== 1) throw new Error("one source required");
+  const account = raw.accounts[0] as { username?: unknown; includeReplies?: unknown };
+  const rawName = String(account.username || "");
+  const handle = (rawName.match(/^(?:https?:\/\/)?(?:x|twitter)\.com\/([A-Za-z0-9_]+)\/?$/i)?.[1]
+    || rawName.replace(/^@/, "")).toLowerCase();
+  if (!/^[a-z0-9_]{1,15}$/.test(handle)
+    || (account.includeReplies !== undefined && typeof account.includeReplies !== "boolean")) {
+    throw new Error("invalid source account");
+  }
+  return { username: handle, includeReplies: account.includeReplies === true };
+}
+
+function sourceKey(seen: MonitorSeen, handle: string): string {
+  const keys = Object.keys(seen).filter(key => key.toLowerCase() === handle);
+  if (keys.length > 1) throw new Error("ambiguous source progress keys");
+  const key = keys[0] ?? handle;
+  const watermark = seen[key];
+  if (watermark !== undefined && (typeof watermark !== "string" || !/^\d+$/.test(watermark))) {
+    throw new Error("invalid source watermark");
+  }
+  const pending = seen._pending?.[key];
+  if (pending !== undefined && (!Array.isArray(pending) || pending.some(id => !/^\d+$/.test(id)))) {
+    throw new Error("invalid source pending IDs");
+  }
+  const floor = seen._initializedBefore?.[key];
+  if (floor !== undefined && !/^\d+$/.test(floor)) throw new Error("invalid initialization watermark");
+  return key;
+}
+
+async function collectOnce(entry: string, directory: string, url: string): Promise<boolean> {
+  assertXCooldown();
+  return await new Promise<boolean>((resolve, reject) => {
+    // Collector output contains post text and filesystem details: do not copy it
+    // into the parent service log. The receipt and saved post are the evidence.
+    const child = spawn(process.execPath, [entry, url], {
+      cwd: directory, env: process.env, stdio: "ignore",
+    });
+    child.once("error", reject);
+    child.once("close", code => resolve(code === 0));
+  });
+}
+
+export async function runRadarMonitor(): Promise<Receipt> {
+  const runId = process.env.X_ROUND_ID;
+  if (!runId || !/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) throw new Error("invalid X_ROUND_ID");
+  const receiptFile = absoluteEnv("X_ROUND_RECEIPT_FILE");
+  const seenFile = absoluteEnv("X_SEEN_FILE");
+  const watchlistFile = absoluteEnv("X_WATCHLIST");
+  const library = absoluteEnv("LIBRARY");
+  const directory = absoluteEnv("X_COLLECT_DIR");
+  const entry = absoluteEnv("X_COLLECT_ENTRY");
+  const cookieFile = absoluteEnv("X_COOKIES_FILE");
+  const trafficFile = absoluteEnv("X_TRAFFIC_FILE");
+  const cooldownFile = absoluteEnv("X_COOLDOWN_FILE");
+  if (new Set([receiptFile, seenFile, watchlistFile, entry, cookieFile, trafficFile, cooldownFile]).size !== 7) {
+    throw new Error("overlapping worker paths");
+  }
+  const { username, includeReplies } = readAccount(watchlistFile);
+  const startedAt = new Date().toISOString();
+  const activatedAt = Date.parse(process.env.X_COLLECTION_STARTED_AT || "");
+  if (!Number.isSafeInteger(activatedAt) || activatedAt < 1288834974657 || activatedAt > Date.parse(startedAt)) {
+    throw new Error("invalid X_COLLECTION_STARTED_AT");
+  }
+  const receipt: Receipt = { runId, handle: username, startedAt, finishedAt: startedAt,
+    baseline: new Date(activatedAt).toISOString(), status: "partial", coverageComplete: false,
+    observedPostIds: [], completedPostIds: [], pendingCount: 0 };
+  const activationId = (BigInt(activatedAt) - 1288834974657n) << 22n;
+  const inWindow = (id: string) => /^\d+$/.test(id) && BigInt(id) >= activationId;
+  // A crash leaves an explicit partial receipt; exit status alone is never success.
+  writePrivateJson(receiptFile, receipt);
+  let browser: Awaited<ReturnType<typeof puppeteer.launch>> | undefined;
+  try {
+    assertXCooldown();
+    const seen = readSeen(seenFile);
+    const key = sourceKey(seen, username);
+    let lastSeen = accountWatermark(seen, key);
+    receipt.pendingCount = seen._pending?.[key]?.length ?? 0;
+    if (lastSeen === "0") {
+      // Use the run's persisted activation, not this retry's time or newest
+      // returned post: announcements since activation must not be skipped.
+      lastSeen = (((BigInt(activatedAt) - 1288834974657n) << 22n) - 1n).toString();
+      seen[key] = lastSeen;
+      seen._initializedBefore = { ...seen._initializedBefore, [key]: lastSeen };
+      writePrivateJson(seenFile, seen);
+    }
+    let cookies: ReturnType<typeof getXCookies>;
+    try { cookies = getXCookies(); }
+    catch { receipt.status = "auth_required"; return receipt; }
+    browser = await puppeteer.launch({
+      executablePath: process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      headless: true, args: ["--no-sandbox"],
+    });
+    const anchor = await browser.newPage();
+    await anchor.setCookie(...cookies);
+    let trafficFailure: unknown;
+    const timeline = await fetchWatchedTimeline(anchor, username, includeReplies,
+      async (page, account, replies, route = replies ? "replies" : "posts") => {
+        if (trafficFailure) throw trafficFailure;
+        assertXCooldown();
+        const tab = await page.browserContext().newPage();
+        let cleanup: (() => void) | undefined;
+        try {
+          cleanup = attachXTraffic(tab);
+          tab.on("request", handlePageRequest);
+          await tab.setRequestInterception(true);
+          return await readFeed(tab, account, replies, route);
+        } finally {
+          tab.off("request", handlePageRequest);
+          try { cleanup?.(); }
+          catch (error) { trafficFailure = error; throw error; }
+          finally { await tab.close().catch(() => {}); }
+        }
+      });
+    if (trafficFailure) throw trafficFailure;
+    assertXCooldown();
+    receipt.coverageComplete = timeline.coverageComplete;
+    receipt.observedPostIds = [...new Set(timeline.tweets.map(tweet => tweet.id).filter(inWindow))];
+    if (/\/(?:i\/flow\/login|login|account\/access)(?:\/|$)/.test(timeline.finalUrl)) {
+      receipt.status = "auth_required";
+      return receipt;
+    }
+    const candidates = accountCandidates(timeline.tweets, seen, key);
+    const completed = readCompletedPostIds(library, candidates.map(tweet => tweet.id));
+    receipt.completedPostIds = [...completed].filter(inWindow);
+    for (const id of completed) completePendingTweet(seen, key, id);
+    const fresh = selectUncollectedTweets(timeline.tweets, seen, key, completed);
+    rememberPendingTweets(seen, key, fresh);
+    writePrivateJson(seenFile, seen);
+    receipt.pendingCount = fresh.length;
+    await browser.close();
+    browser = undefined;
+    let allChildrenSucceeded = true;
+    for (const tweet of fresh) {
+      assertXCooldown();
+      const succeeded = await collectOnce(entry, directory, tweet.url);
+      assertXCooldown();
+      if (succeeded && readCompletedPostIds(library, [tweet.id]).has(tweet.id)) {
+        completePendingTweet(seen, key, tweet.id);
+        completed.add(tweet.id);
+        if (inWindow(tweet.id) && !receipt.completedPostIds.includes(tweet.id)) receipt.completedPostIds.push(tweet.id);
+      } else allChildrenSucceeded = false;
+      receipt.pendingCount = seen._pending?.[key]?.length ?? 0;
+      writePrivateJson(seenFile, seen);
+      writePrivateJson(receiptFile, receipt);
+    }
+    if (timeline.coverageComplete) {
+      const remaining = new Set(seen._pending?.[key] ?? []);
+      const ordered = accountCandidates(timeline.tweets, seen, key)
+        .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+      let watermark = lastSeen;
+      for (const tweet of ordered) {
+        if (remaining.has(tweet.id)) break;
+        if (completed.has(tweet.id) || receipt.completedPostIds.includes(tweet.id)) {
+          watermark = advanceWatermark(watermark, tweet.id);
+        }
+      }
+      seen[key] = watermark;
+      writePrivateJson(seenFile, seen);
+    }
+    if (timeline.coverageComplete && receipt.pendingCount === 0 && allChildrenSucceeded) receipt.status = "complete";
+    return receipt;
+  } catch (error) {
+    if (error instanceof XCooldownError) {
+      receipt.status = "rate_limited";
+      receipt.retryNotBefore = error.retryNotBefore;
+    }
+    return receipt;
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    receipt.finishedAt = new Date().toISOString();
+    writePrivateJson(receiptFile, receipt);
+  }
+}
+
+if (/radar-monitor[/\\]index/.test(process.argv[1] ?? "")) {
+  runRadarMonitor().then(receipt => {
+    console.log(JSON.stringify({ runId: receipt.runId, handle: receipt.handle, status: receipt.status,
+      observed: receipt.observedPostIds.length, completed: receipt.completedPostIds.length,
+      pending: receipt.pendingCount, retryNotBefore: receipt.retryNotBefore }));
+    process.exitCode = receipt.status === "complete" ? 0 : 1;
+  }).catch(() => { console.error("radar monitor input or receipt persistence failed"); process.exitCode = 1; });
+}
