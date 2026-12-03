@@ -2,10 +2,23 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
 
+export const X_RATE_LIMIT_EXIT_CODE = 4;
+
 export class XCooldownError extends Error {
   constructor(readonly retryNotBefore: number) {
     super(`X 全局冷却至 ${new Date(retryNotBefore).toISOString()}，本轮停止，不切换账号重试`);
   }
+}
+
+export function isExplicitXRound(): boolean {
+  return process.env.X_ROUND_END_AT !== undefined;
+}
+
+/** Ordinary collectors retain their retries; explicit radar rounds must stop. */
+export function rethrowXRoundStop(error: unknown): void {
+  if (!isExplicitXRound()) return;
+  if (error instanceof XCooldownError) throw error;
+  assertXCooldown();
 }
 
 function privatePath(name: "X_TRAFFIC_FILE" | "X_COOLDOWN_FILE"): string | undefined {
@@ -55,7 +68,7 @@ export function assertXCooldown(): void {
   if (until > Date.now()) throw new XCooldownError(until);
 }
 
-function retryDeadline(headers: Record<string, string>): number {
+export function xRateLimitDeadline(headers: Record<string, string> = {}): number {
   const now = Date.now();
   const retry = headers["retry-after"]?.trim();
   const after = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry || "");
@@ -98,6 +111,20 @@ function saveCooldown(file: string, until: number): number {
     }
     if (lockFd !== undefined) { fs.closeSync(lockFd); fs.unlinkSync(lock); }
   }
+}
+
+/** One deadline implementation for browser, direct media and video downloads. */
+export function recordXRateLimit(headers: Record<string, string> = {}): XCooldownError {
+  let until = xRateLimitDeadline(headers);
+  try {
+    const file = privatePath("X_COOLDOWN_FILE");
+    if (file) until = saveCooldown(file, until);
+  } catch {
+    const error = new XCooldownError(until);
+    error.message += "；冷却记录写入失败，禁止继续本轮";
+    throw error;
+  }
+  return new XCooldownError(until);
 }
 
 type TrafficKind = { resource: "document" | "api"; postId?: string };
@@ -151,13 +178,9 @@ export function attachXTraffic(page: Page): () => void {
     if (!type) return;
     try {
       const status = response.status();
-      let until: number | undefined;
-      if (status === 429) {
-        until = retryDeadline(response.headers());
-        if (cooldownFile) until = saveCooldown(cooldownFile, until);
-      }
+      const limited = status === 429 ? recordXRateLimit(response.headers()) : undefined;
       if (trafficFile) appendTraffic(trafficFile, { at: new Date().toISOString(), event: "response", status, ...type });
-      if (until) stop(new XCooldownError(until));
+      if (limited) stop(limited);
     } catch (error) { stop(error); }
   };
   page.on("request", onRequest);

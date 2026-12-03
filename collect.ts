@@ -11,6 +11,8 @@ import { extract } from "./tweet-extract";
 import { getXCookies, createTweetJsonFetcher } from "./tweet-fetch-client";
 import { postBodyNeedsTranslation, translateAndPersistPost, writePostFiles } from "./post-content";
 import { repairContextBatch } from "./context-repair";
+import { assertXCooldown, isExplicitXRound, rethrowXRoundStop, XCooldownError, X_RATE_LIMIT_EXIT_CODE } from "./x-round-traffic";
+import { checkMediaRateLimit, runVideoDownload } from "./x-media-download";
 
 export { extract, extractReplyToPost } from "./tweet-extract";
 export { getXCookies, createTweetJsonFetcher, fetchTweetJson, fetchReplyToPost, TweetJsonFetcher } from "./tweet-fetch-client";
@@ -42,8 +44,12 @@ const MAX_VIDEO_BYTES = (() => {
 
 // 用 curl 下载:它认 http(s)_proxy(国内 pbs.twimg.com 直连被墙,必须走代理),-L 跟跳转。
 function download(url: string, dest: string, maxBytes?: number): void {
-  const r = spawnSync("curl", ["-fsL", "--max-time", "60",
-    ...(maxBytes ? ["--max-filesize", String(maxBytes)] : []), url, "-o", dest], { stdio: "ignore" });
+  const round = isExplicitXRound();
+  if (round) assertXCooldown();
+  const r = spawnSync("curl", [...(round ? ["-q", "--retry", "0", "-D", "-"] : []), "-fsL", "--max-time", "60",
+    ...(maxBytes ? ["--max-filesize", String(maxBytes)] : []), url, "-o", dest], round
+    ? { encoding: "utf8", maxBuffer: 64 * 1024 } : { stdio: "ignore", encoding: "utf8" });
+  if (round) { checkMediaRateLimit(r.stdout || ""); assertXCooldown(); }
   if (r.status !== 0 || !fs.existsSync(dest) || fs.statSync(dest).size === 0
     || (maxBytes !== undefined && fs.statSync(dest).size > maxBytes)) {
     throw new Error(`下载失败:${url}`);
@@ -103,13 +109,12 @@ function estimateVideoBytes(info: any): number | null {
   return Math.ceil((bestVideoTbr + bestAudioTbr) * 1000 / 8 * duration);
 }
 
-function shouldDownloadVideo(base: string[], cookieFile: string, url: string): boolean {
-  const r = spawnSync(base[0], [
-    ...base.slice(1),
+async function shouldDownloadVideo(base: string[], cookieFile: string, url: string): Promise<boolean> {
+  const r = await runVideoDownload(base, [
     "--cookies", cookieFile,
     ...ytdlpProxyArgs(),
     "--no-playlist", "--dump-single-json", "--skip-download", url,
-  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  ], true);
   if (r.status !== 0 || !r.stdout.trim()) {
     console.warn("视频大小预检失败,改用 yt-dlp --max-filesize 兜底");
     return true;
@@ -261,7 +266,7 @@ export async function collect(url: string): Promise<string> {
       if (!u) continue;
       const dest = path.join(folder, file);
       const src = avatar ? u.replace(/_normal\./, "_400x400.") : u;
-      try { download(src, dest); } catch { /* 跳过单张失败 */ }
+      try { download(src, dest); } catch (error) { rethrowXRoundStop(error); /* 跳过普通单张失败 */ }
     }
     downloadQuotedMedia(post.quoted, folder, download, MAX_VIDEO_BYTES);
 
@@ -270,18 +275,21 @@ export async function collect(url: string): Promise<string> {
       console.log("yt-dlp 下载视频...");
       const base = ytdlpBase();
       const cookieFile = writeYtdlpCookies(getXCookies(), folder);
-      const shouldDownload = shouldDownloadVideo(base, cookieFile, url);
-      const r = shouldDownload
-        ? spawnSync(base[0], [
-          ...base.slice(1),
+      let r: Awaited<ReturnType<typeof runVideoDownload>>;
+      try {
+        const shouldDownload = await shouldDownloadVideo(base, cookieFile, url);
+        r = shouldDownload
+        ? await runVideoDownload(base, [
           "--cookies", cookieFile,
           ...ytdlpProxyArgs(),
           "--max-filesize", String(MAX_VIDEO_BYTES),
           "--no-progress", "--no-playlist", "--merge-output-format", "mp4", "-f", "bv*+ba/best",
           "-o", path.join(folder, "media/video.%(ext)s"), url,
-        ], { stdio: "inherit" })
-        : { status: 1, error: undefined };
-      try { fs.unlinkSync(cookieFile); } catch { /* ignore */ }
+        ])
+        : { status: 1, stdout: "", stderr: "" };
+      } finally {
+        try { fs.unlinkSync(cookieFile); } catch { /* ignore */ }
+      }
       if (r.error) {
         console.warn(`yt-dlp 启动失败:${r.error.message}; PATH=${process.env.PATH ?? ""}`);
       }
@@ -303,7 +311,10 @@ export async function collect(url: string): Promise<string> {
     try {
       const repaired = await repairContextBatch({ root: LIBRARY_ROOT, postIds: [post.tweet_id], limit: 1, fetcher });
       console.log(`上下文补齐: ${JSON.stringify(repaired)}`);
-    } catch (error) { console.warn(`正文已保存，上下文留待后续补齐: ${error}`); }
+    } catch (error) {
+      rethrowXRoundStop(error);
+      console.warn(`正文已保存，上下文留待后续补齐: ${error}`);
+    }
 
     console.log(`\n✅ 采集完成:${folder}`);
     const imageCount = post.media.filter(m => m.type === "photo" || m.type === "article_cover" || m.type === "article_image").length;
@@ -325,5 +336,9 @@ if (/collect[/\\]index/.test(process.argv[1] ?? "")) {
     console.error("用法: node collect.js <x.com 推文 URL>");
     process.exit(1);
   }
-  collect(url).catch(e => { console.error(e); process.exit(e instanceof TweetUnavailableError ? TWEET_UNAVAILABLE_EXIT_CODE : 1); });
+  collect(url).catch(e => {
+    console.error(e);
+    process.exit(e instanceof XCooldownError ? X_RATE_LIMIT_EXIT_CODE
+      : e instanceof TweetUnavailableError ? TWEET_UNAVAILABLE_EXIT_CODE : 1);
+  });
 }

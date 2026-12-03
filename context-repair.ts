@@ -4,6 +4,7 @@ import { extract, extractQuotedTarget, extractReplyToPost } from "./tweet-extrac
 import { TweetUnavailableError } from "./tweet-json-fetcher";
 import { replyToNeedsTranslation, translate, translateReplyToPost } from "./post-content";
 import { fetchPublicContext, isRateLimitError } from "./context-public-provider";
+import { isExplicitXRound, recordXRateLimit, rethrowXRoundStop } from "./x-round-traffic";
 import {
   acquireContextLock, asQuotedPost, ContextKind, contextDue, libraryRoot, listStoredPosts,
   localReferenceIndex, mergeContext, missingContextKinds, preserveContextReference, readStoredPost, referenceComplete, validTweetId,
@@ -72,6 +73,8 @@ export async function repairContextBatch(options: ContextRepairOptions): Promise
         return await fetcher.fetch(`https://x.com/i/status/${id}`);
       } catch (error) {
         const rateLimited = isRateLimitError(error);
+        rethrowXRoundStop(error);
+        if (isExplicitXRound() && rateLimited) throw recordXRateLimit();
         if (error instanceof TweetUnavailableError) throw error;
         if (attempt >= 1) {
           if (previousRateLimited && rateLimited) throw new PersistentRateLimitError(errorMessage(error));
@@ -137,7 +140,9 @@ export async function repairContextBatch(options: ContextRepairOptions): Promise
         try { await repair(); }
         catch (error) { failure = error; }
         if (failure) {
-          save(next => { next.context_repair = { ...next.context_repair, [kind]: pendingState(previous, failure) }; });
+          try {
+            save(next => { next.context_repair = { ...next.context_repair, [kind]: pendingState(previous, failure) }; });
+          } finally { rethrowXRoundStop(failure); }
           failed = true;
           unavailable ||= failure instanceof TweetUnavailableError;
           console.warn(`上下文待补 ${post.tweet_id}/${kind}: ${errorMessage(failure)}`);

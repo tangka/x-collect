@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import puppeteer from "puppeteer-core";
 import { getXCookies, handlePageRequest } from "./tweet-fetch-client";
 import { fetchWatchedTimeline, readFeed } from "./monitor-timeline";
-import { assertXCooldown, attachXTraffic, XCooldownError } from "./x-round-traffic";
+import { assertXCooldown, attachXTraffic, XCooldownError, xRateLimitDeadline, X_RATE_LIMIT_EXIT_CODE } from "./x-round-traffic";
 import {
   accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
   readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets,
@@ -116,7 +116,11 @@ async function collectOnce(entry: string, directory: string, url: string): Promi
       cwd: directory, env: process.env, stdio: "ignore",
     });
     child.once("error", reject);
-    child.once("close", code => resolve(code === 0));
+    child.once("close", code => {
+      // Persisting cooldown may have failed; the child still must stop this round.
+      if (code === X_RATE_LIMIT_EXIT_CODE) reject(new XCooldownError(xRateLimitDeadline()));
+      else resolve(code === 0);
+    });
   });
 }
 

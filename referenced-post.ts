@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { MediaItem, QuotedPost, ReferenceAuthor, ReferenceMediaItem } from "./types";
+import { rethrowXRoundStop } from "./x-round-traffic";
 
 export function referenceAuthor(userResult: any): ReferenceAuthor | null {
   const handle = String(userResult?.core?.screen_name ?? userResult?.legacy?.screen_name ?? "").trim();
@@ -72,7 +73,7 @@ export function downloadQuotedMedia(
     try {
       download(quoted.author_info.avatar_source_url.replace(/_normal\./, "_400x400."), path.join(folder, file));
       quoted.author_info.avatar = file;
-    } catch { /* Keep the original source URL for a later profile refresh. */ }
+    } catch (error) { rethrowXRoundStop(error); /* Keep the source URL for a later profile refresh. */ }
   }
   for (const [index, item] of (quoted.media || []).entries()) {
     if (!item.source_url) continue;
@@ -91,9 +92,10 @@ export function downloadQuotedMedia(
         }
       }
       item.file = file;
-    } catch {
+    } catch (error) {
       delete item.file;
       try { fs.unlinkSync(destination); } catch { /* An unavailable source remains metadata-only. */ }
+      rethrowXRoundStop(error);
     }
   }
 }
