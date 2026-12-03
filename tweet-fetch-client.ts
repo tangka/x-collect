@@ -8,6 +8,7 @@ import puppeteer, { CookieParam, HTTPRequest } from "puppeteer-core";
 import { captureTweetJson } from "./tweet-json-fetcher";
 import { deepFind, extractReplyToPost } from "./tweet-extract";
 import { ReplyToPost } from "./types";
+import { readExplicitXCookies } from "./x-cookie-session";
 
 // Existing authenticated Chrome fetch path, shared by collection and context backfill.
 
@@ -27,6 +28,7 @@ const COOKIES_DB =
 // ---------- cookie(macOS Chrome 解密 / 或 cookies.json)----------
 
 export function getXCookies(): CookieParam[] {
+  if (process.env.X_COOKIES_FILE !== undefined) return readExplicitXCookies(process.env.X_COOKIES_FILE);
   const cookiesJson = path.join(ROOT, "cookies.json");
   if (fs.existsSync(cookiesJson)) {
     return JSON.parse(fs.readFileSync(cookiesJson, "utf8")) as CookieParam[];
