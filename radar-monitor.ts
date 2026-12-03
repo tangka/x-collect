@@ -9,6 +9,7 @@ import { assertXCooldown, attachXTraffic, XCooldownError } from "./x-round-traff
 import {
   accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
   readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets,
+  MONITOR_LOOKBACK_MS,
   type MonitorSeen,
 } from "./monitor-progress";
 
@@ -23,6 +24,8 @@ interface Receipt {
   coverageComplete: boolean;
   observedPostIds: string[];
   completedPostIds: string[];
+  catchupObservedPostIds: string[];
+  catchupCompletedPostIds: string[];
   pendingCount: number;
   retryNotBefore?: number;
 }
@@ -140,8 +143,13 @@ export async function runRadarMonitor(): Promise<Receipt> {
   }
   const receipt: Receipt = { runId, handle: username, startedAt, finishedAt: startedAt,
     baseline: new Date(activatedAt).toISOString(), status: "partial", coverageComplete: false,
-    observedPostIds: [], completedPostIds: [], pendingCount: 0 };
+    observedPostIds: [], completedPostIds: [], catchupObservedPostIds: [], catchupCompletedPostIds: [], pendingCount: 0 };
   const activationId = (BigInt(activatedAt) - 1288834974657n) << 22n;
+  // Trial accounting starts at activation, but collection must recover the
+  // normal recent-post window missed while the former reader was unavailable.
+  const oldFloor = (activationId - 1n).toString();
+  const recoveryFloor = (((BigInt(Math.max(1288834974657, activatedAt - MONITOR_LOOKBACK_MS))
+    - 1288834974657n) << 22n) - 1n).toString();
   const inWindow = (id: string) => /^\d+$/.test(id) && BigInt(id) >= activationId;
   // A crash leaves an explicit partial receipt; exit status alone is never success.
   writePrivateJson(receiptFile, receipt);
@@ -152,12 +160,14 @@ export async function runRadarMonitor(): Promise<Receipt> {
     const key = sourceKey(seen, username);
     let lastSeen = accountWatermark(seen, key);
     receipt.pendingCount = seen._pending?.[key]?.length ?? 0;
-    if (lastSeen === "0") {
-      // Use the run's persisted activation, not this retry's time or newest
-      // returned post: announcements since activation must not be skipped.
-      lastSeen = (((BigInt(activatedAt) - 1288834974657n) << 22n) - 1n).toString();
-      seen[key] = lastSeen;
-      seen._initializedBefore = { ...seen._initializedBefore, [key]: lastSeen };
+    if (lastSeen === "0" || seen._initializedBefore?.[key] === oldFloor) {
+      // Migrate only this trial's exact old initialization. Never reset a real
+      // advanced watermark or unrelated imported progress; pending is retained.
+      if (lastSeen === "0" || lastSeen === oldFloor) {
+        lastSeen = recoveryFloor;
+        seen[key] = lastSeen;
+      }
+      seen._initializedBefore = { ...seen._initializedBefore, [key]: recoveryFloor };
       writePrivateJson(seenFile, seen);
     }
     let cookies: ReturnType<typeof getXCookies>;
@@ -192,6 +202,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
     assertXCooldown();
     receipt.coverageComplete = timeline.coverageComplete;
     receipt.observedPostIds = [...new Set(timeline.tweets.map(tweet => tweet.id).filter(inWindow))];
+    receipt.catchupObservedPostIds = [...new Set(timeline.tweets.map(tweet => tweet.id)
+      .filter(id => /^\d+$/.test(id) && BigInt(id) > BigInt(recoveryFloor) && !inWindow(id)))];
     if (/\/(?:i\/flow\/login|login|account\/access)(?:\/|$)/.test(timeline.finalUrl)) {
       receipt.status = "auth_required";
       return receipt;
@@ -215,6 +227,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
         completePendingTweet(seen, key, tweet.id);
         completed.add(tweet.id);
         if (inWindow(tweet.id) && !receipt.completedPostIds.includes(tweet.id)) receipt.completedPostIds.push(tweet.id);
+        if (!inWindow(tweet.id)) receipt.catchupCompletedPostIds.push(tweet.id);
       } else allChildrenSucceeded = false;
       receipt.pendingCount = seen._pending?.[key]?.length ?? 0;
       writePrivateJson(seenFile, seen);
