@@ -81,7 +81,7 @@ export interface TweetJsonFetcher {
   close(): Promise<void>;
 }
 
-function handlePageRequest(request: HTTPRequest): void {
+export function handlePageRequest(request: HTTPRequest): void {
   if (request.isInterceptResolutionHandled()) return;
   const blocked = ["image", "media", "font"].includes(request.resourceType());
   void (blocked ? request.abort("blockedbyclient") : request.continue()).catch(() => {
