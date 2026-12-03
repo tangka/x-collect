@@ -61,7 +61,13 @@ function retryDeadline(headers: Record<string, string>): number {
   const after = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry || "");
   const reset = Number(headers["x-rate-limit-reset"]) * 1000;
   const deadlines = [after, reset].filter(n => Number.isSafeInteger(n) && n > now && n <= 8.64e15);
-  return deadlines.length ? Math.max(...deadlines) : now + 15 * 60_000;
+  const serverDeadline = deadlines.length ? Math.max(...deadlines) : now + 15 * 60_000;
+  const roundEnd = process.env.X_ROUND_END_AT;
+  if (roundEnd === undefined) return serverDeadline;
+  const roundDeadline = Date.parse(roundEnd);
+  if (!Number.isSafeInteger(roundDeadline)) throw new Error("invalid X round end");
+  // A short Retry-After never permits another author in the same round.
+  return Math.max(serverDeadline, roundDeadline);
 }
 
 function saveCooldown(file: string, until: number): number {
