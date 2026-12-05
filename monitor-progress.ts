@@ -68,6 +68,8 @@ export function selectUncollectedTweets(
 interface SavedPost {
   collection?: { status?: unknown };
   tweet_id?: unknown;
+  url?: unknown;
+  is_retweet?: unknown;
   created_at?: unknown;
   text_en?: unknown;
   text_zh?: unknown;
@@ -95,6 +97,17 @@ export function readCompletedPostIds(library: string, candidateIds: readonly str
     requested.set(materialId,[...(requested.get(materialId) || []),id]);
   }
   const completed = new Set<string>();
+  const candidates = new Set(candidateIds);
+  const unmatched: { folder: string; id: string }[] = [];
+  function recordCompleted(post: SavedPost, id: string): void {
+    if (!isCompletedPost(post, id)) return;
+    for (const sourceId of requested.get(id) || []) completed.add(sourceId);
+    // Browser collection unwraps a repost into its original ID and folder, but
+    // retains the requested source URL. Mentions and quoted URLs are not evidence.
+    if (post.is_retweet !== true || typeof post.url !== "string") return;
+    const sourceId = post.url.match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/[a-z0-9_]{1,15}\/status\/(\d+)(?:[/?#]|$)/i)?.[1];
+    if (sourceId && candidates.has(sourceId)) completed.add(sourceId);
+  }
   function scan(directory: string, nested = false): void {
     if (!fs.existsSync(directory)) return;
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -105,13 +118,25 @@ export function readCompletedPostIds(library: string, candidateIds: readonly str
         continue;
       }
       const id = entry.name.match(/_(\d+)$/)?.[1];
-      if (!id || !requested.has(id)) continue;
+      if (!id) continue;
+      if (!requested.has(id)) {
+        unmatched.push({ folder, id });
+        continue;
+      }
       try {
         const post = JSON.parse(fs.readFileSync(path.join(folder, "post.json"), "utf8"));
-        if (isCompletedPost(post, id)) for (const sourceId of requested.get(id) || []) completed.add(sourceId);
+        recordCompleted(post, id);
       } catch { /* Missing, partial or invalid output must remain retryable. */ }
     }
   }
   scan(library);
+  // Only inspect other material IDs if direct IDs or API aliases left work.
+  for (const { folder, id } of unmatched) {
+    if (completed.size === candidates.size) break;
+    try {
+      const post: SavedPost = JSON.parse(fs.readFileSync(path.join(folder, "post.json"), "utf8"));
+      recordCompleted(post, id);
+    } catch { /* Unverified repost identities remain pending. */ }
+  }
   return completed;
 }
