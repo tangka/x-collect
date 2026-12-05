@@ -54,6 +54,7 @@ export interface ContextRepairState {
 }
 
 export interface PostData {
+  collection?: { provider: "official-api"; status: "pending" | "complete"; attempted_at: string };
   tweet_id: string;      // URL 里的状态 id(文件夹后缀,跨 skill 复用的 key)
   url: string;
   created_at: string;

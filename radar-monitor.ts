@@ -6,6 +6,9 @@ import puppeteer from "puppeteer-core";
 import { getXCookies, handlePageRequest } from "./tweet-fetch-client";
 import { fetchWatchedTimeline, readFeed } from "./monitor-timeline";
 import { assertXCooldown, attachXTraffic, XCooldownError, xRateLimitDeadline, X_RATE_LIMIT_EXIT_CODE } from "./x-round-traffic";
+import { OfficialApiClient, OfficialApiError } from "./official-api-client";
+import { apiPost, hydrateApiContexts } from "./official-api-post";
+import { persistApiPost } from "./official-api-materials";
 import {
   accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
   readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets,
@@ -13,8 +16,10 @@ import {
   type MonitorSeen,
 } from "./monitor-progress";
 
-type ReceiptStatus = "complete" | "partial" | "rate_limited" | "auth_required";
+type ReceiptStatus = "complete" | "partial" | "rate_limited" | "auth_required" | "budget_exhausted";
 interface Receipt {
+  provider?: "official-api";
+  failureReason?: string;
   runId: string;
   handle: string;
   startedAt: string;
@@ -125,6 +130,8 @@ async function collectOnce(entry: string, directory: string, url: string): Promi
 }
 
 export async function runRadarMonitor(): Promise<Receipt> {
+  const officialApi = process.env.X_SOURCE_PROVIDER === "official-api";
+  if (process.env.X_SOURCE_PROVIDER && !officialApi) throw new Error("unknown X source provider");
   const runId = process.env.X_ROUND_ID;
   if (!runId || !/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) throw new Error("invalid X_ROUND_ID");
   const receiptFile = absoluteEnv("X_ROUND_RECEIPT_FILE");
@@ -133,7 +140,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
   const library = absoluteEnv("LIBRARY");
   const directory = absoluteEnv("X_COLLECT_DIR");
   const entry = absoluteEnv("X_COLLECT_ENTRY");
-  const cookieFile = absoluteEnv("X_COOKIES_FILE");
+  const cookieFile = officialApi ? absoluteEnv("X_API_CREDENTIALS_FILE") : absoluteEnv("X_COOKIES_FILE");
   const trafficFile = absoluteEnv("X_TRAFFIC_FILE");
   const cooldownFile = absoluteEnv("X_COOLDOWN_FILE");
   if (new Set([receiptFile, seenFile, watchlistFile, entry, cookieFile, trafficFile, cooldownFile]).size !== 7) {
@@ -145,7 +152,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
   if (!Number.isSafeInteger(activatedAt) || activatedAt < 1288834974657 || activatedAt > Date.parse(startedAt)) {
     throw new Error("invalid X_COLLECTION_STARTED_AT");
   }
-  const receipt: Receipt = { runId, handle: username, startedAt, finishedAt: startedAt,
+  const receipt: Receipt = { ...(officialApi ? { provider: "official-api" as const } : {}),
+    runId, handle: username, startedAt, finishedAt: startedAt,
     baseline: new Date(activatedAt).toISOString(), status: "partial", coverageComplete: false,
     observedPostIds: [], completedPostIds: [], catchupObservedPostIds: [], catchupCompletedPostIds: [], pendingCount: 0 };
   const activationId = (BigInt(activatedAt) - 1288834974657n) << 22n;
@@ -174,35 +182,44 @@ export async function runRadarMonitor(): Promise<Receipt> {
       seen._initializedBefore = { ...seen._initializedBefore, [key]: recoveryFloor };
       writePrivateJson(seenFile, seen);
     }
-    let cookies: ReturnType<typeof getXCookies>;
-    try { cookies = getXCookies(); }
-    catch { receipt.status = "auth_required"; return receipt; }
-    browser = await puppeteer.launch({
-      executablePath: process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      headless: true, args: ["--no-sandbox"],
-    });
-    const anchor = await browser.newPage();
-    await anchor.setCookie(...cookies);
-    let trafficFailure: unknown;
-    const timeline = await fetchWatchedTimeline(anchor, username, includeReplies,
-      async (page, account, replies, route = replies ? "replies" : "posts") => {
-        if (trafficFailure) throw trafficFailure;
-        assertXCooldown();
-        const tab = await page.browserContext().newPage();
-        let cleanup: (() => void) | undefined;
-        try {
-          cleanup = attachXTraffic(tab);
-          tab.on("request", handlePageRequest);
-          await tab.setRequestInterception(true);
-          return await readFeed(tab, account, replies, route);
-        } finally {
-          tab.off("request", handlePageRequest);
-          try { cleanup?.(); }
-          catch (error) { trafficFailure = error; throw error; }
-          finally { await tab.close().catch(() => {}); }
-        }
+    let api: OfficialApiClient | undefined;
+    let timeline: Pick<Awaited<ReturnType<typeof fetchWatchedTimeline>>, "tweets" | "coverageComplete" | "finalUrl">;
+    if (officialApi) {
+      api = new OfficialApiClient();
+      const posts = api.timeline(username, includeReplies, lastSeen);
+      timeline = { tweets: posts.map(post=>({ id: post.id, url: `https://x.com/${username}/status/${post.id}` })),
+        coverageComplete: true, finalUrl: "https://api.x.com/2/users/tweets" };
+    } else {
+      let cookies: ReturnType<typeof getXCookies>;
+      try { cookies = getXCookies(); }
+      catch { receipt.status = "auth_required"; return receipt; }
+      browser = await puppeteer.launch({
+        executablePath: process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        headless: true, args: ["--no-sandbox"],
       });
-    if (trafficFailure) throw trafficFailure;
+      const anchor = await browser.newPage();
+      await anchor.setCookie(...cookies);
+      let trafficFailure: unknown;
+      timeline = await fetchWatchedTimeline(anchor, username, includeReplies,
+        async (page, account, replies, route = replies ? "replies" : "posts") => {
+          if (trafficFailure) throw trafficFailure;
+          assertXCooldown();
+          const tab = await page.browserContext().newPage();
+          let cleanup: (() => void) | undefined;
+          try {
+            cleanup = attachXTraffic(tab);
+            tab.on("request", handlePageRequest);
+            await tab.setRequestInterception(true);
+            return await readFeed(tab, account, replies, route);
+          } finally {
+            tab.off("request", handlePageRequest);
+            try { cleanup?.(); }
+            catch (error) { trafficFailure = error; throw error; }
+            finally { await tab.close().catch(() => {}); }
+          }
+        });
+      if (trafficFailure) throw trafficFailure;
+    }
     assertXCooldown();
     receipt.coverageComplete = timeline.coverageComplete;
     receipt.observedPostIds = [...new Set(timeline.tweets.map(tweet => tweet.id).filter(inWindow))];
@@ -213,21 +230,47 @@ export async function runRadarMonitor(): Promise<Receipt> {
       return receipt;
     }
     const candidates = accountCandidates(timeline.tweets, seen, key);
-    const completed = readCompletedPostIds(library, candidates.map(tweet => tweet.id));
+    if (api) {
+      const missing = candidates.filter(tweet=>!api!.tweets.has(tweet.id)).map(tweet=>tweet.id);
+      if (missing.length) {
+        try { api.lookup(missing); }
+        catch (error) {
+          if (!(error instanceof OfficialApiError) || error.status !== "partial") throw error;
+          receipt.failureReason = error.reason;
+        }
+      }
+    }
+    // Reposts retain the original post's ID/date/content in the shared library,
+    // while the author's timeline watermark tracks the source repost ID.
+    const aliases = new Map(candidates.map(tweet=>[tweet.id,
+      api?.tweets.get(tweet.id)?.referenced_tweets?.find(ref=>ref.type === "retweeted")?.id || tweet.id]));
+    const completed = readCompletedPostIds(library, candidates.map(tweet => tweet.id), aliases);
     receipt.completedPostIds = [...completed].filter(inWindow);
     for (const id of completed) completePendingTweet(seen, key, id);
     const fresh = selectUncollectedTweets(timeline.tweets, seen, key, completed);
     rememberPendingTweets(seen, key, fresh);
     writePrivateJson(seenFile, seen);
     receipt.pendingCount = fresh.length;
-    await browser.close();
+    if (browser) await browser.close();
     browser = undefined;
     let allChildrenSucceeded = true;
     for (const tweet of fresh) {
       assertXCooldown();
-      const succeeded = await collectOnce(entry, directory, tweet.url);
+      let succeeded = false;
+      if (api) {
+        try {
+          const raw = api.tweets.get(tweet.id);
+          if (!raw) throw new OfficialApiError("partial", "pending_post_unavailable");
+          hydrateApiContexts([raw],api);
+          await persistApiPost(apiPost(raw,api)); succeeded = true;
+        }
+        catch (error) {
+          if (error instanceof XCooldownError || error instanceof OfficialApiError && error.status !== "partial") throw error;
+          receipt.failureReason = error instanceof OfficialApiError ? error.reason : "post_processing_incomplete";
+        }
+      } else succeeded = await collectOnce(entry, directory, tweet.url);
       assertXCooldown();
-      if (succeeded && readCompletedPostIds(library, [tweet.id]).has(tweet.id)) {
+      if (succeeded && readCompletedPostIds(library, [tweet.id], aliases).has(tweet.id)) {
         completePendingTweet(seen, key, tweet.id);
         completed.add(tweet.id);
         if (inWindow(tweet.id) && !receipt.completedPostIds.includes(tweet.id)) receipt.completedPostIds.push(tweet.id);
@@ -254,6 +297,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
     if (timeline.coverageComplete && receipt.pendingCount === 0 && allChildrenSucceeded) receipt.status = "complete";
     return receipt;
   } catch (error) {
+    if (error instanceof OfficialApiError) { receipt.status = error.status; receipt.failureReason = error.reason; }
     if (error instanceof XCooldownError) {
       receipt.status = "rate_limited";
       receipt.retryNotBefore = error.retryNotBefore;

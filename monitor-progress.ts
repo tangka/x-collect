@@ -66,6 +66,7 @@ export function selectUncollectedTweets(
 }
 
 interface SavedPost {
+  collection?: { status?: unknown };
   tweet_id?: unknown;
   created_at?: unknown;
   text_en?: unknown;
@@ -75,6 +76,7 @@ interface SavedPost {
 }
 
 function isCompletedPost(post: SavedPost, id: string): boolean {
+  if (post.collection && post.collection.status !== "complete") return false;
   if (post.tweet_id !== id || typeof post.created_at !== "string"
     || !Number.isFinite(Date.parse(post.created_at))) return false;
   if (!Array.isArray(post.text_en) || !Array.isArray(post.text_zh)) return false;
@@ -86,8 +88,12 @@ function isCompletedPost(post: SavedPost, id: string): boolean {
     || /^zh(?:-|$)/i.test(String(post.source_lang || "")));
 }
 
-export function readCompletedPostIds(library: string, candidateIds: readonly string[]): Set<string> {
-  const requested = new Set(candidateIds);
+export function readCompletedPostIds(library: string, candidateIds: readonly string[], aliases?: ReadonlyMap<string,string>): Set<string> {
+  const requested = new Map<string,string[]>();
+  for (const id of candidateIds) {
+    const materialId = aliases?.get(id) || id;
+    requested.set(materialId,[...(requested.get(materialId) || []),id]);
+  }
   const completed = new Set<string>();
   function scan(directory: string, nested = false): void {
     if (!fs.existsSync(directory)) return;
@@ -102,7 +108,7 @@ export function readCompletedPostIds(library: string, candidateIds: readonly str
       if (!id || !requested.has(id)) continue;
       try {
         const post = JSON.parse(fs.readFileSync(path.join(folder, "post.json"), "utf8"));
-        if (isCompletedPost(post, id)) completed.add(id);
+        if (isCompletedPost(post, id)) for (const sourceId of requested.get(id) || []) completed.add(sourceId);
       } catch { /* Missing, partial or invalid output must remain retryable. */ }
     }
   }

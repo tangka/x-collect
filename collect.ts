@@ -32,7 +32,7 @@ export {
 
 const LIBRARY_ROOT = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
 const DEFAULT_MAX_VIDEO_BYTES = 200 * 1024 * 1024;
-const MAX_VIDEO_BYTES = (() => {
+export const MAX_VIDEO_BYTES = (() => {
   const raw = process.env.X_COLLECT_MAX_VIDEO_BYTES ?? process.env.X_COLLECT_MAX_VIDEO_MB;
   if (!raw) return DEFAULT_MAX_VIDEO_BYTES;
   const n = Number(raw);
@@ -43,7 +43,7 @@ const MAX_VIDEO_BYTES = (() => {
 // ---------- 工具 ----------
 
 // 用 curl 下载:它认 http(s)_proxy(国内 pbs.twimg.com 直连被墙,必须走代理),-L 跟跳转。
-function download(url: string, dest: string, maxBytes?: number): void {
+export function download(url: string, dest: string, maxBytes?: number): void {
   const round = isExplicitXRound();
   if (round) assertXCooldown();
   const r = spawnSync("curl", [...(round ? ["-q", "--retry", "0", "-D", "-"] : []), "-fsL", "--max-time", "60",
@@ -197,7 +197,7 @@ function getRunLibrary(): string {
   return runLibrary;
 }
 
-function resolveFolder(post: PostData): string {
+export function resolveFolder(post: PostData): string {
   const library = getRunLibrary();
   const date = (() => {
     const d = new Date(post.created_at);
@@ -230,7 +230,7 @@ function findCoverEntry(): string | null {
   return null;
 }
 
-function renderCover(folder: string): void {
+export function renderCover(folder: string): void {
   const entry = findCoverEntry();
   if (!entry) {
     console.warn("   未找到 x-cover(可设 X_COVER_DIR 指向其目录),跳过封面");
