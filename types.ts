@@ -6,6 +6,7 @@ export interface MediaItem {
   type: "photo" | "video" | "animated_gif" | "article_cover" | "article_image";
   file: string;          // 相对文件夹路径,如 media/1.jpg、media/video.mp4
   source_url?: string;   // 图片原始 URL(视频走 yt-dlp,无此字段)
+  video_variants?: string[]; // 官方 API 的 MP4 候选，按码率从高到低
 }
 
 export interface ReferenceAuthor {
@@ -18,6 +19,7 @@ export interface ReferenceAuthor {
 export interface ReferenceMediaItem {
   type: MediaItem["type"];
   source_url?: string;
+  video_variants?: string[];
   file?: string; // 仅在当前素材目录中已成功下载时存在
 }
 
@@ -54,7 +56,9 @@ export interface ContextRepairState {
 }
 
 export interface PostData {
-  collection?: { provider: "official-api"; status: "pending" | "complete"; attempted_at: string };
+  collection?: { provider: "official-api"; status: "pending" | "complete"; attempted_at: string;
+    skipped_media?: { context: "post" | "quote"; source_urls: string[];
+      reason: "video_over_limit"; limit_bytes: number }[] };
   tweet_id: string;      // URL 里的状态 id(文件夹后缀,跨 skill 复用的 key)
   url: string;
   created_at: string;

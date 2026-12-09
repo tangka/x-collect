@@ -12,7 +12,7 @@ import { getXCookies, createTweetJsonFetcher } from "./tweet-fetch-client";
 import { postBodyNeedsTranslation, translateAndPersistPost, writePostFiles } from "./post-content";
 import { repairContextBatch } from "./context-repair";
 import { assertXCooldown, isExplicitXRound, rethrowXRoundStop, XCooldownError, X_RATE_LIMIT_EXIT_CODE } from "./x-round-traffic";
-import { checkMediaRateLimit, runVideoDownload } from "./x-media-download";
+import { checkMediaRateLimit, runVideoDownload, MediaDownloadError } from "./x-media-download";
 
 export { extract, extractReplyToPost } from "./tweet-extract";
 export { getXCookies, createTweetJsonFetcher, fetchTweetJson, fetchReplyToPost, TweetJsonFetcher } from "./tweet-fetch-client";
@@ -31,13 +31,14 @@ export {
 // 修复了旧 x-post-cover 的漏点:媒体(图/视频)、转推全文、长推 note_tweet、引用推。
 
 const LIBRARY_ROOT = process.env.LIBRARY ?? path.join(process.env.HOME!, "wechat-vault/微信公众号/素材库");
-const DEFAULT_MAX_VIDEO_BYTES = 200 * 1024 * 1024;
+const DEFAULT_MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = (() => {
   const raw = process.env.X_COLLECT_MAX_VIDEO_BYTES ?? process.env.X_COLLECT_MAX_VIDEO_MB;
   if (!raw) return DEFAULT_MAX_VIDEO_BYTES;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_MAX_VIDEO_BYTES;
-  return raw === process.env.X_COLLECT_MAX_VIDEO_MB ? Math.floor(n * 1024 * 1024) : Math.floor(n);
+  return Math.min(DEFAULT_MAX_VIDEO_BYTES,
+    raw === process.env.X_COLLECT_MAX_VIDEO_MB ? Math.floor(n * 1024 * 1024) : Math.floor(n));
 })();
 
 // ---------- 工具 ----------
@@ -46,13 +47,17 @@ export const MAX_VIDEO_BYTES = (() => {
 export function download(url: string, dest: string, maxBytes?: number): void {
   const round = isExplicitXRound();
   if (round) assertXCooldown();
-  const r = spawnSync("curl", [...(round ? ["-q", "--retry", "0", "-D", "-"] : []), "-fsL", "--max-time", "60",
-    ...(maxBytes ? ["--max-filesize", String(maxBytes)] : []), url, "-o", dest], round
-    ? { encoding: "utf8", maxBuffer: 64 * 1024 } : { stdio: "ignore", encoding: "utf8" });
+  const r = spawnSync("curl", [...(round ? ["-q", "--retry", "0"] : []), "-D", "-", "-fsL", "--max-time", "60",
+    ...(maxBytes ? ["--max-filesize", String(maxBytes)] : []), url, "-o", dest],
+    { encoding: "utf8", maxBuffer: 64 * 1024 });
   if (round) { checkMediaRateLimit(r.stdout || ""); assertXCooldown(); }
   if (r.status !== 0 || !fs.existsSync(dest) || fs.statSync(dest).size === 0
     || (maxBytes !== undefined && fs.statSync(dest).size > maxBytes)) {
-    throw new Error(`下载失败:${url}`);
+    const status = [...(r.stdout || "").matchAll(/^HTTP\/\S+\s+(\d+)/gm)].at(-1)?.[1];
+    const oversized = r.status === 63 || /maximum file size exceeded/i.test(r.stderr || "")
+      || maxBytes !== undefined && fs.existsSync(dest) && fs.statSync(dest).size > maxBytes;
+    throw new MediaDownloadError(oversized ? "media_over_limit" : r.status === 28 ? "media_download_timeout"
+      : status && Number(status) >= 400 ? `media_http_${status}` : "media_download_failed");
   }
 }
 

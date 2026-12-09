@@ -1,6 +1,10 @@
 import { spawn, spawnSync, SpawnSyncReturns } from "node:child_process";
 import { assertXCooldown, isExplicitXRound, recordXRateLimit, XCooldownError } from "./x-round-traffic";
 
+export class MediaDownloadError extends Error {
+  constructor(readonly reason: string) { super(reason); }
+}
+
 // Headers stay in memory: never log URLs, cookies or raw downloader output.
 export function checkMediaRateLimit(headers: string): void {
   if (!isExplicitXRound()) return;

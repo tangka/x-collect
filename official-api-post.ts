@@ -40,10 +40,10 @@ function media(tweet: ApiTweet, client: OfficialApiClient): ReferenceMediaItem[]
       return { type: item.type, source_url };
     }
     if (item.type !== "video" && item.type !== "animated_gif") throw new OfficialApiError("partial", "unsupported_media_type");
-    const variant = [...(item.variants || [])].filter(v=>v.content_type === "video/mp4" && sourceUrl(v.url,true))
-      .sort((a,b)=>(b.bit_rate || 0)-(a.bit_rate || 0))[0];
-    if (!variant) throw new OfficialApiError("partial", "missing_direct_video");
-    return { type: item.type, source_url: variant.url };
+    const variants = [...(item.variants || [])].filter(v=>v.content_type === "video/mp4" && sourceUrl(v.url,true))
+      .sort((a,b)=>(b.bit_rate || 0)-(a.bit_rate || 0));
+    if (!variants.length) throw new OfficialApiError("partial", "missing_direct_video");
+    return { type: item.type, source_url: variants[0].url, video_variants: [...new Set(variants.map(v=>v.url))] };
   });
 }
 function reference(tweet: ApiTweet, client: OfficialApiClient): ReplyToPost {
@@ -107,7 +107,7 @@ export function apiPost(tweet: ApiTweet, client: OfficialApiClient): PostData {
     is_retweet: !!retweetId, is_reply: !!replyId, reply_to_tweet_id: replyId, reply_to: reply ? reference(reply,client) : null,
     quoted_tweet_id: quoteId, quoted,
     context_repair: { ...(replyId ? { reply: referenceState(!!reply) } : {}), ...(quoteId ? { quote: referenceState(!!quote) } : {}) },
-    media: attachments.map((item,index)=>({ type: item.type, source_url: item.source_url,
+    media: attachments.map((item,index)=>({ ...item,
       file: `media/${item.type === "photo" ? "photo" : "video"}${index+1}.${item.type === "photo" ? "jpg" : "mp4"}` })),
     collection: { provider: "official-api", status: "pending", attempted_at: new Date().toISOString() } };
 }
