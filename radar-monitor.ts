@@ -9,6 +9,7 @@ import { assertXCooldown, attachXTraffic, XCooldownError, xRateLimitDeadline, X_
 import { OfficialApiClient, OfficialApiError } from "./official-api-client";
 import { apiPost, hydrateApiContexts } from "./official-api-post";
 import { persistApiPost } from "./official-api-materials";
+import { MediaDownloadError } from "./x-media-download";
 import {
   accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
   readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets,
@@ -20,6 +21,7 @@ type ReceiptStatus = "complete" | "partial" | "rate_limited" | "auth_required" |
 interface Receipt {
   provider?: "official-api";
   failureReason?: string;
+  failureDetails?: { postId: string; reason: string }[];
   runId: string;
   handle: string;
   startedAt: string;
@@ -33,6 +35,15 @@ interface Receipt {
   catchupCompletedPostIds: string[];
   pendingCount: number;
   retryNotBefore?: number;
+}
+
+function processingFailureReason(error: unknown): string {
+  if (error instanceof XCooldownError) return "rate_limited";
+  if (error instanceof OfficialApiError || error instanceof MediaDownloadError) return error.reason;
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOSPC") return "material_disk_full";
+  if (code === "EACCES" || code === "EPERM" || code === "EROFS") return "material_write_denied";
+  return "post_processing_incomplete";
 }
 
 function absoluteEnv(name: string): string {
@@ -266,7 +277,10 @@ export async function runRadarMonitor(): Promise<Receipt> {
         }
         catch (error) {
           if (error instanceof XCooldownError || error instanceof OfficialApiError && error.status !== "partial") throw error;
-          receipt.failureReason = error instanceof OfficialApiError ? error.reason : "post_processing_incomplete";
+          receipt.failureReason = processingFailureReason(error);
+          if ((receipt.failureDetails?.length || 0) < 20) {
+            (receipt.failureDetails ??= []).push({ postId: tweet.id, reason: receipt.failureReason });
+          }
         }
       } else succeeded = await collectOnce(entry, directory, tweet.url);
       assertXCooldown();
@@ -297,6 +311,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
     if (timeline.coverageComplete && receipt.pendingCount === 0 && allChildrenSucceeded) receipt.status = "complete";
     return receipt;
   } catch (error) {
+    receipt.failureReason = processingFailureReason(error);
     if (error instanceof OfficialApiError) { receipt.status = error.status; receipt.failureReason = error.reason; }
     if (error instanceof XCooldownError) {
       receipt.status = "rate_limited";

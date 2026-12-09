@@ -5,7 +5,7 @@ import { download, resolveFolder, renderCover, MAX_VIDEO_BYTES } from "./collect
 import { translateAndPersistPost, writePostFiles, preserveContextReference } from "./post-content";
 import { PostData, ReferenceMediaItem } from "./types";
 import { ensureApiVideo } from "./official-api-video";
-import { assertXCooldown } from "./x-round-traffic";
+import { assertXCooldown, XCooldownError } from "./x-round-traffic";
 import { OfficialApiError } from "./official-api-client";
 
 function completeFile(file: string): boolean {
@@ -49,7 +49,11 @@ export async function persistApiPost(post: PostData): Promise<string> {
     if (post.quoted) post.quoted = preserveContextReference(previous.quoted,post.quoted);
   }
   // Persist pending before any long translation/download; restart cannot mistake it for completion.
-  await translateAndPersistPost(post,folder);
+  try { await translateAndPersistPost(post,folder); }
+  catch (error) {
+    if (error instanceof XCooldownError || (error as NodeJS.ErrnoException | null)?.code) throw error;
+    throw new OfficialApiError("partial", "translation_or_text_save_failed");
+  }
   if (post.author.avatar_source_url) {
     const avatar = "media/avatar.jpg";
     ensureMedia(post.author.avatar_source_url.replace(/_normal\./,"_400x400."),path.join(folder,avatar));
