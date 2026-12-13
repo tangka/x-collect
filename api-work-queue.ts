@@ -111,17 +111,29 @@ export class ApiWorkQueue {
     this.transaction(() => {
       this.db.prepare(`
         INSERT INTO materials(library,post,folder,priority,handle,run,captured) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(library,post) DO UPDATE SET priority=1, handle=excluded.handle
+        ON CONFLICT(library,post) DO UPDATE SET priority=1, handle=excluded.handle, run=excluded.run
           WHERE excluded.priority>priority AND finished IS NULL
       `).run(library, post, folder, Number(input.priority), handle, run, Date.now());
       const { job } = this.db.prepare("SELECT job FROM materials WHERE library=? AND post=?")
         .get(library, post) as { job: number };
-      this.db.prepare("INSERT OR IGNORE INTO sources(library,source,job) VALUES(?,?,?)").run(library,source,job);
-      if (this.db.prepare("SELECT job FROM sources WHERE library=? AND source=?").get(library,source)?.job !== job) {
-        throw Error("ambiguous source binding");
-      }
+      this.bindSource(job,library,source);
       const add = this.db.prepare("INSERT OR IGNORE INTO stages(job,stage) VALUES(?,?)");
       for (const stage of ["translation","media","finish"]) add.run(job,stage);
+    });
+  }
+
+  private bindSource(job: number, library: string, source: string) {
+    this.db.prepare("INSERT OR IGNORE INTO sources(library,source,job) VALUES(?,?,?)").run(library,source,job);
+    if (this.db.prepare("SELECT job FROM sources WHERE library=? AND source=?").get(library,source)?.job !== job) {
+      throw Error("ambiguous source binding");
+    }
+  }
+
+  bind(job: number, library: string, source: string, handle: string, run: string, priority: boolean) {
+    this.transaction(() => {
+      this.bindSource(job,library,source);
+      if (priority) this.db.prepare("UPDATE materials SET priority=1,handle=?,run=? WHERE job=? AND priority=0 AND finished IS NULL")
+        .run(handle,run,job);
     });
   }
 

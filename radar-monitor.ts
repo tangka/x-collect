@@ -9,6 +9,7 @@ import { assertXCooldown, attachXTraffic, XCooldownError, xRateLimitDeadline, X_
 import { OfficialApiClient, OfficialApiError } from "./official-api-client";
 import { apiPost, hydrateApiContexts } from "./official-api-post";
 import { persistApiPost } from "./official-api-materials";
+import { ApiCapture, Handoff } from "./api-capture";
 import { processingFailureReason } from "./api-failure";
 import {
   accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
@@ -20,6 +21,8 @@ import {
 type ReceiptStatus = "complete" | "partial" | "rate_limited" | "auth_required" | "budget_exhausted";
 interface Receipt {
   provider?: "official-api";
+  scope?: "originals";
+  postProcessing?: Handoff[];
   failureReason?: string;
   failureDetails?: { postId: string; reason: string }[];
   runId: string;
@@ -168,6 +171,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
   // A crash leaves an explicit partial receipt; exit status alone is never success.
   writePrivateJson(receiptFile, receipt);
   let browser: Awaited<ReturnType<typeof puppeteer.launch>> | undefined;
+  let capture: ApiCapture | undefined;
   try {
     assertXCooldown();
     const seen = readSeen(seenFile);
@@ -187,6 +191,11 @@ export async function runRadarMonitor(): Promise<Receipt> {
     let api: OfficialApiClient | undefined;
     let timeline: Pick<Awaited<ReturnType<typeof fetchWatchedTimeline>>, "tweets" | "coverageComplete" | "finalUrl">;
     if (officialApi) {
+      if (process.env.X_POST_QUEUE !== undefined) {
+        capture = new ApiCapture(absoluteEnv("X_POST_QUEUE"), library, username, runId, process.env.X_POST_PRIORITY === "1");
+        receipt.scope = "originals";
+        receipt.postProcessing = [];
+      }
       api = new OfficialApiClient();
       const posts = api.timeline(username, includeReplies, lastSeen);
       timeline = { tweets: posts.map(post=>({ id: post.id, url: `https://x.com/${username}/status/${post.id}` })),
@@ -233,7 +242,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
     }
     const candidates = accountCandidates(timeline.tweets, seen, key);
     if (api) {
-      const missing = candidates.filter(tweet=>!api!.tweets.has(tweet.id)).map(tweet=>tweet.id);
+      const missing = candidates.filter(tweet => !api!.tweets.has(tweet.id) && !capture?.known(tweet.id))
+        .map(tweet => tweet.id);
       if (missing.length) {
         try { api.lookup(missing); }
         catch (error) {
@@ -245,7 +255,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
     // Reposts retain the original post's ID/date/content in the shared library,
     // while the author's timeline watermark tracks the source repost ID.
     const aliases = new Map(candidates.map(tweet=>[tweet.id,
-      api?.tweets.get(tweet.id)?.referenced_tweets?.find(ref=>ref.type === "retweeted")?.id || tweet.id]));
+      api?.tweets.get(tweet.id)?.referenced_tweets?.find(ref=>ref.type === "retweeted")?.id
+        || capture?.known(tweet.id) || tweet.id]));
     const completed = readCompletedPostIds(library, candidates.map(tweet => tweet.id), aliases);
     receipt.completedPostIds = [...completed].filter(inWindow);
     for (const id of completed) completePendingTweet(seen, key, id);
@@ -256,15 +267,23 @@ export async function runRadarMonitor(): Promise<Receipt> {
     if (browser) await browser.close();
     browser = undefined;
     let allChildrenSucceeded = true;
+    const captured = new Set(completed);
     for (const tweet of fresh) {
       assertXCooldown();
       let succeeded = false;
+      let handoff: Handoff | undefined;
       if (api) {
         try {
-          const raw = api.tweets.get(tweet.id);
-          if (!raw) throw new OfficialApiError("partial", "pending_post_unavailable");
-          hydrateApiContexts([raw],api);
-          await persistApiPost(apiPost(raw,api)); succeeded = true;
+          const client = api;
+          const material = () => {
+            const raw = client.tweets.get(tweet.id);
+            if (!raw) throw new OfficialApiError("partial", "pending_post_unavailable");
+            hydrateApiContexts([raw],client);
+            return apiPost(raw,client);
+          };
+          if (capture) handoff = capture.store(tweet.id, aliases.get(tweet.id)!, material);
+          else await persistApiPost(material());
+          succeeded = true;
         }
         catch (error) {
           if (error instanceof XCooldownError || error instanceof OfficialApiError && error.status !== "partial") throw error;
@@ -275,9 +294,13 @@ export async function runRadarMonitor(): Promise<Receipt> {
         }
       } else succeeded = await collectOnce(entry, directory, tweet.url);
       assertXCooldown();
-      if (succeeded && readCompletedPostIds(library, [tweet.id], aliases).has(tweet.id)) {
+      if (handoff) {
+        receipt.postProcessing!.push(handoff);
+        captured.add(tweet.id);
         completePendingTweet(seen, key, tweet.id);
-        completed.add(tweet.id);
+      } else if (succeeded && readCompletedPostIds(library, [tweet.id], aliases).has(tweet.id)) {
+        completePendingTweet(seen, key, tweet.id);
+        captured.add(tweet.id);
         if (inWindow(tweet.id) && !receipt.completedPostIds.includes(tweet.id)) receipt.completedPostIds.push(tweet.id);
         if (!inWindow(tweet.id)) receipt.catchupCompletedPostIds.push(tweet.id);
       } else allChildrenSucceeded = false;
@@ -292,7 +315,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
       let watermark = lastSeen;
       for (const tweet of ordered) {
         if (remaining.has(tweet.id)) break;
-        if (completed.has(tweet.id) || receipt.completedPostIds.includes(tweet.id)) {
+        if (captured.has(tweet.id)) {
           watermark = advanceWatermark(watermark, tweet.id);
         }
       }
@@ -310,6 +333,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
     }
     return receipt;
   } finally {
+    capture?.close();
     if (browser) await browser.close().catch(() => {});
     receipt.finishedAt = new Date().toISOString();
     writePrivateJson(receiptFile, receipt);
