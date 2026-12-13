@@ -125,6 +125,7 @@ export function writePostFiles(post: PostData, folder: string, options: {
   preserveContext?: boolean;
   contextOnly?: boolean;
   expectedContext?: PostData;
+  mergeLatest?: (latest: PostData) => PostData;
 } = {}): PostData | null {
   const postPath = path.join(folder, "post.json");
   const lockFile = path.join(folder, ".post-write.lock");
@@ -139,7 +140,11 @@ export function writePostFiles(post: PostData, folder: string, options: {
     const latest = fs.existsSync(postPath) ? JSON.parse(fs.readFileSync(postPath, "utf8")) as PostData : null;
     if (latest && latest.tweet_id !== post.tweet_id) throw new Error("素材 ID 已变化；拒绝覆盖");
     let merged = post;
-    if (options.contextOnly) {
+    if (options.mergeLatest) {
+      if (!latest) throw new Error("素材已不存在，拒绝重建");
+      merged = options.mergeLatest(latest);
+      if (merged.tweet_id !== post.tweet_id) throw new Error("素材 ID 不一致");
+    } else if (options.contextOnly) {
       if (!latest || !options.expectedContext
         || JSON.stringify(contextFields(latest)) !== JSON.stringify(contextFields(options.expectedContext))) return null;
       merged = { ...latest, ...contextFields(post) };
@@ -207,12 +212,7 @@ function translationErrorMessage(error: unknown): string {
   return raw.replace(/\s+/g, " ").trim().slice(0, 500) || "翻译失败";
 }
 
-export async function translateAndPersistPost(
-  post: PostData,
-  folder: string,
-  translateParagraphs: (paragraphs: string[]) => Promise<string[]> = translate,
-  options: { bodyOnly?: boolean } = {},
-): Promise<void> {
+export function planPostTranslation(post: PostData, options: { bodyOnly?: boolean } = {}) {
   const bodyNeedsTranslation = postBodyNeedsTranslation(post);
   const parentNeedsTranslation = !options.bodyOnly && replyToNeedsTranslation(post.reply_to);
   const quoteNeedsTranslation = !options.bodyOnly && replyToNeedsTranslation(post.quoted);
@@ -227,7 +227,19 @@ export async function translateAndPersistPost(
     target_lang: TARGET_LANG,
     ...(needsTranslation ? { attempted_at: new Date().toISOString() } : {}),
   };
-  writePostFiles(post, folder, { preserveContext: options.bodyOnly });
+  return { bodyNeedsTranslation, parentNeedsTranslation, quoteNeedsTranslation, needsTranslation };
+}
+
+export async function translateAndPersistPost(
+  post: PostData,
+  folder: string,
+  translateParagraphs: (paragraphs: string[]) => Promise<string[]> = translate,
+  options: { bodyOnly?: boolean; persistTranslation?: (post: PostData) => void } = {},
+): Promise<void> {
+  const { bodyNeedsTranslation, parentNeedsTranslation, quoteNeedsTranslation, needsTranslation } =
+    planPostTranslation(post, options);
+  const save = options.persistTranslation ?? (() => writePostFiles(post, folder, { preserveContext: options.bodyOnly }));
+  if (!options.persistTranslation || !needsTranslation) save(post);
 
   if (!needsTranslation) return;
 
@@ -242,7 +254,7 @@ export async function translateAndPersistPost(
       target_lang: TARGET_LANG,
       attempted_at: new Date().toISOString(),
     };
-    writePostFiles(post, folder, { preserveContext: options.bodyOnly });
+    save(post);
   } catch (error) {
     post.translation = {
       status: "pending",
@@ -250,7 +262,7 @@ export async function translateAndPersistPost(
       attempted_at: new Date().toISOString(),
       error: translationErrorMessage(error),
     };
-    writePostFiles(post, folder, { preserveContext: options.bodyOnly });
+    save(post);
     throw error;
   }
 }

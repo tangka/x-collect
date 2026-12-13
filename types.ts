@@ -57,6 +57,7 @@ export interface ContextRepairState {
 
 export interface PostData {
   collection?: { provider: "official-api"; status: "pending" | "complete"; attempted_at: string;
+    media_ready?: boolean;
     skipped_media?: { context: "post" | "quote"; source_urls: string[];
       reason: "video_over_limit"; limit_bytes: number }[] };
   tweet_id: string;      // URL 里的状态 id(文件夹后缀,跨 skill 复用的 key)
