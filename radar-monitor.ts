@@ -9,7 +9,7 @@ import { assertXCooldown, attachXTraffic, XCooldownError, xRateLimitDeadline, X_
 import { OfficialApiClient, OfficialApiError } from "./official-api-client";
 import { apiPost, hydrateApiContexts } from "./official-api-post";
 import { persistApiPost } from "./official-api-materials";
-import { MediaDownloadError } from "./x-media-download";
+import { processingFailureReason } from "./api-failure";
 import {
   accountCandidates, accountWatermark, advanceWatermark, completePendingTweet,
   readCompletedPostIds, rememberPendingTweets, selectUncollectedTweets,
@@ -35,15 +35,6 @@ interface Receipt {
   catchupCompletedPostIds: string[];
   pendingCount: number;
   retryNotBefore?: number;
-}
-
-function processingFailureReason(error: unknown): string {
-  if (error instanceof XCooldownError) return "rate_limited";
-  if (error instanceof OfficialApiError || error instanceof MediaDownloadError) return error.reason;
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  if (code === "ENOSPC") return "material_disk_full";
-  if (code === "EACCES" || code === "EPERM" || code === "EROFS") return "material_write_denied";
-  return "post_processing_incomplete";
 }
 
 function absoluteEnv(name: string): string {
