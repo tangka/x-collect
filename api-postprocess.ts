@@ -90,7 +90,7 @@ process.umask(0o077);
 const lane = process.argv[2];
 if (lane !== "translation" && lane !== "media") throw Error("invalid post-processing lane");
 run(lane).catch(() => {
-  process.stderr.write("official API processing worker unavailable\n");
+  process.stderr.write("API processing worker unavailable\n");
   process.exitCode = 1;
   if (process.connected) process.disconnect?.();
 });

@@ -2,6 +2,10 @@ import { ApiTweet, ApiUser, OfficialApiClient, OfficialApiError } from "./offici
 import { ContextRepairState, PostData, QuotedPost, ReferenceMediaItem, ReplyToPost } from "./types";
 import { TARGET_LANG } from "./post-content";
 
+// Only normalized data and explicit lookups reach the material writer.
+export type ApiSource = Pick<OfficialApiClient, "tweets" | "users" | "media" | "unavailable" | "lookup" | "timeline">
+  & { readonly provider: "official-api" | "fxtwitter" };
+
 function sourceUrl(raw: string | undefined, video = false): string | undefined {
   if (!raw) return;
   try {
@@ -11,7 +15,7 @@ function sourceUrl(raw: string | undefined, video = false): string | undefined {
     if (url.hostname === "pbs.twimg.com") return raw;
   } catch { /* Invalid or non-X media sources are never fetched. */ }
 }
-function author(tweet: ApiTweet, client: OfficialApiClient): ApiUser {
+function author(tweet: ApiTweet, client: ApiSource): ApiUser {
   const user = client.users.get(tweet.author_id);
   if (!user || !/^[A-Za-z0-9_]{1,15}$/.test(user.username) || typeof user.name !== "string") {
     throw new OfficialApiError("partial", "missing_post_author");
@@ -30,7 +34,7 @@ function text(tweet: ApiTweet): string[] {
   }
   return body.split(/\n\s*\n/).map(paragraph => paragraph.trim()).filter(Boolean);
 }
-function media(tweet: ApiTweet, client: OfficialApiClient): ReferenceMediaItem[] {
+function media(tweet: ApiTweet, client: ApiSource): ReferenceMediaItem[] {
   return (tweet.attachments?.media_keys || []).map(key => {
     const item = client.media.get(key);
     if (!item) throw new OfficialApiError("partial", "missing_media_expansion");
@@ -46,7 +50,7 @@ function media(tweet: ApiTweet, client: OfficialApiClient): ReferenceMediaItem[]
     return { type: item.type, source_url: variants[0].url, video_variants: [...new Set(variants.map(v=>v.url))] };
   });
 }
-function reference(tweet: ApiTweet, client: OfficialApiClient): ReplyToPost {
+function reference(tweet: ApiTweet, client: ApiSource): ReplyToPost {
   const user = author(tweet, client);
   return { tweet_id: tweet.id, url: `https://x.com/${user.username}/status/${tweet.id}`, created_at: tweet.created_at,
     author: { name: user.name, handle: `@${user.username}`, avatar_source_url: sourceUrl(user.profile_image_url) },
@@ -59,7 +63,7 @@ function referenceState(found: boolean): ContextRepairState {
 }
 
 /** Fetch the immediate context only. A quoted thread is not an unbounded crawler. */
-export function hydrateApiContexts(tweets: ApiTweet[], client: OfficialApiClient): void {
+export function hydrateApiContexts(tweets: ApiTweet[], client: ApiSource): void {
   const targets = new Set<string>();
   for (const tweet of tweets) for (const ref of tweet.referenced_tweets || []) targets.add(ref.id);
   const needsLookup = (id: string) => {
@@ -77,7 +81,7 @@ export function hydrateApiContexts(tweets: ApiTweet[], client: OfficialApiClient
   if (nested.length) client.lookup(nested);
 }
 
-export function apiPost(tweet: ApiTweet, client: OfficialApiClient): PostData {
+export function apiPost(tweet: ApiTweet, client: ApiSource): PostData {
   const retweetId = tweet.referenced_tweets?.find(ref=>ref.type === "retweeted")?.id;
   const body = retweetId ? client.tweets.get(retweetId) : tweet;
   if (!body) throw new OfficialApiError("partial", "retweet_original_unavailable");
@@ -109,5 +113,5 @@ export function apiPost(tweet: ApiTweet, client: OfficialApiClient): PostData {
     context_repair: { ...(replyId ? { reply: referenceState(!!reply) } : {}), ...(quoteId ? { quote: referenceState(!!quote) } : {}) },
     media: attachments.map((item,index)=>({ ...item,
       file: `media/${item.type === "photo" ? "photo" : "video"}${index+1}.${item.type === "photo" ? "jpg" : "mp4"}` })),
-    collection: { provider: "official-api", status: "pending", attempted_at: new Date().toISOString() } };
+    collection: { provider: client.provider, status: "pending", attempted_at: new Date().toISOString() } };
 }

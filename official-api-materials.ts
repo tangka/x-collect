@@ -61,7 +61,8 @@ export function persistApiSource(post: PostData): string {
     if (post.reply_to) post.reply_to = preserveContextReference(previous.reply_to,post.reply_to);
     if (post.quoted) post.quoted = preserveContextReference(previous.quoted,post.quoted);
   }
-  post.collection = { provider: "official-api", status: "pending", attempted_at: new Date().toISOString() };
+  if (!post.collection) throw new Error("API material source missing");
+  post.collection = { provider: post.collection.provider, status: "pending", attempted_at: new Date().toISOString() };
   planPostTranslation(post);
   writePostFiles(post, folder);
   return folder;
@@ -72,7 +73,7 @@ export function readApiPost(folder: string, id: string): PostData {
   if (!fs.lstatSync(file).isFile() || !fs.lstatSync(folder).isDirectory()
     || !fs.lstatSync(path.join(folder, "media")).isDirectory()) throw new Error("invalid API material path");
   const post = JSON.parse(fs.readFileSync(file, "utf8")) as PostData;
-  if (post.tweet_id !== id || post.collection?.provider !== "official-api") {
+  if (post.tweet_id !== id || !["official-api", "fxtwitter"].includes(post.collection?.provider ?? "")) {
     throw new Error("API material identity changed");
   }
   return post;

@@ -6,8 +6,9 @@ import puppeteer from "puppeteer-core";
 import { getXCookies, handlePageRequest } from "./tweet-fetch-client";
 import { fetchWatchedTimeline, readFeed } from "./monitor-timeline";
 import { assertXCooldown, attachXTraffic, XCooldownError, xRateLimitDeadline, X_RATE_LIMIT_EXIT_CODE } from "./x-round-traffic";
-import { OfficialApiClient, OfficialApiError } from "./official-api-client";
-import { apiPost, hydrateApiContexts } from "./official-api-post";
+import { FxTwitterClient } from "./fxtwitter-client";
+import { cachedAuthor, OfficialApiClient, OfficialApiError } from "./official-api-client";
+import { apiPost, ApiSource, hydrateApiContexts } from "./official-api-post";
 import { persistApiPost } from "./official-api-materials";
 import { ApiCapture, Handoff } from "./api-capture";
 import { processingFailureReason } from "./api-failure";
@@ -20,7 +21,9 @@ import {
 
 type ReceiptStatus = "complete" | "partial" | "rate_limited" | "auth_required" | "budget_exhausted";
 interface Receipt {
-  provider?: "official-api";
+  provider?: ApiSource["provider"];
+  observedUsername?: string;
+  retryOfficial?: boolean;
   scope?: "originals";
   postProcessing?: Handoff[];
   failureReason?: string;
@@ -135,8 +138,8 @@ async function collectOnce(entry: string, directory: string, url: string): Promi
 }
 
 export async function runRadarMonitor(): Promise<Receipt> {
-  const officialApi = process.env.X_SOURCE_PROVIDER === "official-api";
-  if (process.env.X_SOURCE_PROVIDER && !officialApi) throw new Error("unknown X source provider");
+  const provider = process.env.X_SOURCE_PROVIDER || undefined;
+  if (provider !== undefined && provider !== "official-api" && provider !== "fxtwitter") throw new Error("unknown X source provider");
   const runId = process.env.X_ROUND_ID;
   if (!runId || !/^[A-Za-z0-9_.:-]{1,128}$/.test(runId)) throw new Error("invalid X_ROUND_ID");
   const receiptFile = absoluteEnv("X_ROUND_RECEIPT_FILE");
@@ -145,7 +148,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
   const library = absoluteEnv("LIBRARY");
   const directory = absoluteEnv("X_COLLECT_DIR");
   const entry = absoluteEnv("X_COLLECT_ENTRY");
-  const cookieFile = officialApi ? absoluteEnv("X_API_CREDENTIALS_FILE") : absoluteEnv("X_COOKIES_FILE");
+  const cookieFile = provider === "fxtwitter" ? absoluteEnv("X_API_STATE_DIRECTORY")
+    : provider === "official-api" ? absoluteEnv("X_API_CREDENTIALS_FILE") : absoluteEnv("X_COOKIES_FILE");
   const trafficFile = absoluteEnv("X_TRAFFIC_FILE");
   const cooldownFile = absoluteEnv("X_COOLDOWN_FILE");
   if (new Set([receiptFile, seenFile, watchlistFile, entry, cookieFile, trafficFile, cooldownFile]).size !== 7) {
@@ -157,7 +161,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
   if (!Number.isSafeInteger(activatedAt) || activatedAt < 1288834974657 || activatedAt > Date.parse(startedAt)) {
     throw new Error("invalid X_COLLECTION_STARTED_AT");
   }
-  const receipt: Receipt = { ...(officialApi ? { provider: "official-api" as const } : {}),
+  const receipt: Receipt = { provider,
     runId, handle: username, startedAt, finishedAt: startedAt,
     baseline: new Date(activatedAt).toISOString(), status: "partial", coverageComplete: false,
     observedPostIds: [], completedPostIds: [], catchupObservedPostIds: [], catchupCompletedPostIds: [], pendingCount: 0 };
@@ -188,18 +192,23 @@ export async function runRadarMonitor(): Promise<Receipt> {
       seen._initializedBefore = { ...seen._initializedBefore, [key]: recoveryFloor };
       writePrivateJson(seenFile, seen);
     }
-    let api: OfficialApiClient | undefined;
+    let api: ApiSource | undefined;
     let timeline: Pick<Awaited<ReturnType<typeof fetchWatchedTimeline>>, "tweets" | "coverageComplete" | "finalUrl">;
-    if (officialApi) {
+    if (provider) {
       if (process.env.X_POST_QUEUE !== undefined) {
         capture = new ApiCapture(absoluteEnv("X_POST_QUEUE"), library, username, runId, process.env.X_POST_PRIORITY === "1");
         receipt.scope = "originals";
         receipt.postProcessing = [];
       }
-      api = new OfficialApiClient();
+      api = provider === "fxtwitter"
+        ? new FxTwitterClient(cachedAuthor(username), id => capture?.known(id), seen._initializedBefore?.[key])
+        : new OfficialApiClient();
       const posts = api.timeline(username, includeReplies, lastSeen);
+      if (api instanceof FxTwitterClient && api.observedUsername?.toLowerCase() !== username) {
+        receipt.observedUsername = api.observedUsername;
+      }
       timeline = { tweets: posts.map(post=>({ id: post.id, url: `https://x.com/${username}/status/${post.id}` })),
-        coverageComplete: true, finalUrl: "https://api.x.com/2/users/tweets" };
+        coverageComplete: true, finalUrl: provider === "fxtwitter" ? "https://api.fxtwitter.com" : "https://api.x.com/2/users/tweets" };
     } else {
       let cookies: ReturnType<typeof getXCookies>;
       try { cookies = getXCookies(); }
@@ -245,6 +254,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
       const missing = candidates.filter(tweet => !api!.tweets.has(tweet.id) && !capture?.known(tweet.id))
         .map(tweet => tweet.id);
       if (missing.length) {
+        // Old pending source IDs can be reposts with no public wrapper ID.
+        if (provider === "fxtwitter") throw new OfficialApiError("partial", "fx_pending_source");
         try { api.lookup(missing); }
         catch (error) {
           if (!(error instanceof OfficialApiError) || error.status !== "partial") throw error;
@@ -261,6 +272,20 @@ export async function runRadarMonitor(): Promise<Receipt> {
     receipt.completedPostIds = [...completed].filter(inWindow);
     for (const id of completed) completePendingTweet(seen, key, id);
     const fresh = selectUncollectedTweets(timeline.tweets, seen, key, completed);
+    // Verify the whole author before persisting any new pending IDs or
+    // moving the cursor. A paid recovery can then start at the same boundary.
+    const ready = new Map<string, ReturnType<typeof apiPost>>();
+    const materialFor = (client: ApiSource, id: string) => {
+      const saved = ready.get(id);
+      if (saved) return saved;
+      const raw = client.tweets.get(id);
+      if (!raw) throw new OfficialApiError("partial", "pending_post_unavailable");
+      hydrateApiContexts([raw], client);
+      return apiPost(raw, client);
+    };
+    if (api instanceof FxTwitterClient) {
+      for (const tweet of fresh) ready.set(tweet.id, materialFor(api, tweet.id));
+    }
     rememberPendingTweets(seen, key, fresh);
     writePrivateJson(seenFile, seen);
     receipt.pendingCount = fresh.length;
@@ -275,12 +300,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
       if (api) {
         try {
           const client = api;
-          const material = () => {
-            const raw = client.tweets.get(tweet.id);
-            if (!raw) throw new OfficialApiError("partial", "pending_post_unavailable");
-            hydrateApiContexts([raw],client);
-            return apiPost(raw,client);
-          };
+          const material = () => materialFor(client, tweet.id);
           if (capture) handoff = capture.store(tweet.id, aliases.get(tweet.id)!, material);
           else await persistApiPost(material());
           succeeded = true;
@@ -327,6 +347,11 @@ export async function runRadarMonitor(): Promise<Receipt> {
   } catch (error) {
     receipt.failureReason = processingFailureReason(error);
     if (error instanceof OfficialApiError) { receipt.status = error.status; receipt.failureReason = error.reason; }
+    if (provider === "fxtwitter" && error instanceof OfficialApiError && error.status === "partial"
+        && !receipt.postProcessing?.length && error.reason !== "round_deadline") {
+      receipt.retryOfficial = true;
+      receipt.coverageComplete = false;
+    }
     if (error instanceof XCooldownError) {
       receipt.status = "rate_limited";
       receipt.retryNotBefore = error.retryNotBefore;

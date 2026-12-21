@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { assertXCooldown, recordXRateLimit } from "./x-round-traffic";
+import { ApiReadError as OfficialApiError, apiTraffic, requestApi } from "./api-transport";
+export { OfficialApiError };
 
 export interface ApiUser { id: string; username: string; name: string; profile_image_url?: string }
 export interface ApiMedia {
@@ -23,11 +23,6 @@ interface ApiResponse {
   includes?: { tweets?: ApiTweet[]; users?: ApiUser[]; media?: ApiMedia[] };
   errors?: { resource_id?: string; value?: string; title?: string; type?: string; parameter?: string }[];
   meta?: { next_token?: string; result_count?: number };
-}
-export class OfficialApiError extends Error {
-  constructor(readonly status: "budget_exhausted" | "auth_required" | "partial", readonly reason: string) {
-    super(`X official API: ${reason}`);
-  }
 }
 const TWEET_FIELDS = "author_id,created_at,lang,public_metrics,referenced_tweets,attachments,entities,note_tweet,withheld";
 const fields = () => new URLSearchParams({ "tweet.fields": TWEET_FIELDS,
@@ -51,6 +46,26 @@ function writeCache(file: string, value: unknown): void {
   finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
 }
 
+function cachedUsers(file: string): Record<string, ApiUser> {
+  let cache: Record<string, ApiUser> = {};
+  if (fs.existsSync(file)) {
+    try { cache = JSON.parse(privateFile(file)); }
+    catch { throw new Error("API user cache invalid; not reinitializing"); }
+    if (!cache || typeof cache !== "object" || Array.isArray(cache)) throw new Error("API user cache invalid");
+  }
+  return cache;
+}
+
+// The public reader only needs the existing public identity, never a token.
+export function cachedAuthor(handle: string): ApiUser {
+  const dir = process.env.X_API_STATE_DIRECTORY || "";
+  const user = cachedUsers(path.join(dir, "user-cache.json"))[handle];
+  if (!idValid(user?.id) || user.username.toLowerCase() !== handle) {
+    throw new OfficialApiError("partial", "fx_uncached_author");
+  }
+  return user;
+}
+
 export class OfficialApiClient {
   readonly tweets = new Map<string, ApiTweet>();
   readonly users = new Map<string, ApiUser>();
@@ -71,45 +86,12 @@ export class OfficialApiClient {
       || stat.uid !== process.getuid?.()) throw new Error("API state directory permissions invalid");
     this.cacheFile = path.join(directory, "user-cache.json");
   }
-  private traffic(value: Record<string, unknown>): void {
-    const file = process.env.X_TRAFFIC_FILE;
-    if (!file || !path.isAbsolute(file)) throw new Error("API traffic path missing");
-    const fd = fs.openSync(file, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY
-      | fs.constants.O_NOFOLLOW, 0o600);
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || stat.uid !== process.getuid?.()) throw new Error("unsafe API traffic file");
-      fs.writeSync(fd, JSON.stringify({ at: new Date().toISOString(), resource: "api", provider: "official-api", ...value }) + "\n");
-    } finally { fs.closeSync(fd); }
-  }
+  readonly provider = "official-api" as const;
   private request(route: string, params: URLSearchParams, operation: string): ApiResponse {
-    assertXCooldown();
-    const deadline = Date.parse(process.env.X_ROUND_END_AT || "");
-    if (!Number.isFinite(deadline) || Date.now() >= deadline - 5000) throw new OfficialApiError("partial", "round_deadline");
-    const url = new URL(route, "https://api.x.com"); url.search = params.toString();
-    this.traffic({ event: "request", operation });
-    // Credential stays on stdin, never in command arguments, console or receipts.
-    const result = spawnSync("curl", ["-q", "--silent", "--show-error", "--include", "--retry", "0",
-      "--proto", "=https", "--max-time", "30", "--connect-timeout", "10", "--config", "-", url.href],
-    { input: `header = "Authorization: Bearer ${this.token}"\n`, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-      timeout: Math.min(35_000, deadline - Date.now()) });
-    let body = result.stdout || "", status = 0;
-    let headers: Record<string, string> = {};
-    while (/^HTTP\//.test(body)) {
-      const boundary = body.search(/\r?\n\r?\n/);
-      if (boundary < 0) break;
-      const block = body.slice(0, boundary);
-      status = Number(block.match(/^HTTP\/\S+\s+(\d{3})/)?.[1]); headers = {};
-      for (const line of block.split(/\r?\n/).slice(1)) {
-        const match = /^([^:]+):\s*(.*)$/.exec(line); if (match) headers[match[1].toLowerCase()] = match[2];
-      }
-      body = body.slice(boundary).replace(/^\r?\n\r?\n/, "");
-    }
-    this.traffic({ event: "response", operation, status, transportOk: result.status === 0 });
-    if (status === 429) throw recordXRateLimit(headers);
+    const { status, body, transportOk } = requestApi({ provider: this.provider, token: this.token }, route, params, operation);
     if (status === 402) throw new OfficialApiError("budget_exhausted", "credits_depleted");
     if (status === 401 || status === 403) throw new OfficialApiError("auth_required", "access_denied");
-    if (result.status !== 0 || status < 200 || status >= 300) throw new OfficialApiError("partial", `request_failed_${status}`);
+    if (!transportOk || status < 200 || status >= 300) throw new OfficialApiError("partial", `request_failed_${status}`);
     let response: ApiResponse;
     try { response = JSON.parse(body); } catch { throw new OfficialApiError("partial", "invalid_json"); }
     if (!response || typeof response !== "object") throw new OfficialApiError("partial", "invalid_response");
@@ -124,18 +106,19 @@ export class OfficialApiClient {
       const id = error.resource_id || error.value;
       if (idValid(id) && /resource-not-found|not-authorized-for-resource/.test(error.type || "")) this.unavailable.add(id);
     }
-    this.traffic({ event: "resources", operation, posts: posts.length,
+    // Public resource identities for UTC billing-window deduplication. Never
+    // include response bodies, request headers or account credentials.
+    const authors = response.includes?.users ?? [];
+    const account = Array.isArray(response.data) ? undefined : response.data;
+    apiTraffic(this.provider, { event: "resources", operation, posts: posts.length,
+      postIds: [...posts, ...(response.includes?.tweets ?? [])].map(post => post.id),
+      userIds: [...authors, ...(account?.id ? [account] : [])].map(user => user.id),
       includedPosts: response.includes?.tweets?.length || 0, users: (response.includes?.users?.length || 0)
         + (!Array.isArray(response.data) && response.data?.id ? 1 : 0), media: response.includes?.media?.length || 0 });
     return response;
   }
   userId(handle: string): string {
-    let cache: Record<string, ApiUser> = {};
-    if (fs.existsSync(this.cacheFile)) {
-      try { cache = JSON.parse(privateFile(this.cacheFile)); }
-      catch { throw new Error("API user cache invalid; not reinitializing"); }
-      if (!cache || typeof cache !== "object" || Array.isArray(cache)) throw new Error("API user cache invalid");
-    }
+    const cache = cachedUsers(this.cacheFile);
     const cached = cache[handle];
     if (cached && idValid(cached.id) && cached.username.toLowerCase() === handle) {
       this.users.set(cached.id, cached); return cached.id;

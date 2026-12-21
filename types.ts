@@ -56,7 +56,7 @@ export interface ContextRepairState {
 }
 
 export interface PostData {
-  collection?: { provider: "official-api"; status: "pending" | "complete"; attempted_at: string;
+  collection?: { provider: "official-api" | "fxtwitter"; status: "pending" | "complete"; attempted_at: string;
     media_ready?: boolean;
     skipped_media?: { context: "post" | "quote"; source_urls: string[];
       reason: "video_over_limit"; limit_bytes: number }[] };
