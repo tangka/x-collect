@@ -15,6 +15,7 @@ import { assertXCooldown, isExplicitXRound, rethrowXRoundStop, XCooldownError, X
 import { checkMediaRateLimit, runVideoDownload, MediaDownloadError } from "./x-media-download";
 
 export { extract, extractReplyToPost } from "./tweet-extract";
+export { launchCollectorBrowser } from "./collector-browser";
 export { getXCookies, createTweetJsonFetcher, fetchTweetJson, fetchReplyToPost, TweetJsonFetcher } from "./tweet-fetch-client";
 export { replyToNeedsTranslation, translateReplyToPost, translateAndPersistPost, writeContentMd, writePostFiles } from "./post-content";
 
@@ -242,7 +243,10 @@ export function renderCover(folder: string): void {
     return;
   }
   console.log("生成封面...");
-  const r = spawnSync("node", [entry, folder], { stdio: "inherit", env: process.env });
+  const r = spawnSync(process.execPath, [entry, folder], {
+    stdio: "inherit", timeout: 90_000, killSignal: "SIGKILL",
+    env: { ...process.env, X_COLLECT_COVER_PARENT: String(process.pid) },
+  });
   if (r.status === 0 && fs.existsSync(path.join(folder, "cover.png"))) {
     console.log("   cover.png ✅");
   } else {
@@ -325,6 +329,10 @@ export async function collect(url: string): Promise<string> {
     const imageCount = post.media.filter(m => m.type === "photo" || m.type === "article_cover" || m.type === "article_image").length;
     console.log(`   content.md / post.json / media/(图 ${imageCount}${hasVideo ? " + 视频" : ""})`);
 
+    // Rendering starts a separate process. Don't keep a finished capture
+    // browser open during synchronous cover work.
+    await fetcher.close();
+    fetcher = undefined;
     renderCover(folder);
     return folder;
   } finally {
@@ -336,6 +344,11 @@ export async function collect(url: string): Promise<string> {
 // dist/collect/index.js;ncc 打包后该守卫会失稳(入口模块判断不准 → 整包静默空转、exit 0
 // 不采集,monitor 却当成功推进水位 → 丢素材)。改判「被执行的脚本是不是 collect 入口」,稳。
 if (/collect[/\\]index/.test(process.argv[1] ?? "")) {
+  // monitor owns the IPC pipe. Even SIGKILL of monitor closes its end.
+  if (process.channel) {
+    process.once("disconnect", () => process.exit(1));
+    process.channel.unref();
+  }
   const url = process.argv[2];
   if (!url || !/x\.com|twitter\.com/.test(url)) {
     console.error("用法: node collect.js <x.com 推文 URL>");

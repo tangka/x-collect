@@ -30,6 +30,14 @@ node dist/backfill-replies/index.js "/path/to/素材库" thsottiaux
 
 `monitor`:盯 `watchlist.json` 自动采。详见 SKILL.md。
 
+### 自动化 Chrome 的退出与并发
+
+关注列表、单条抓取、上下文补采和雷达浏览器模式共用 `collector-browser.ts`。用调试管道绑定 Chrome 与采集进程；外层任务退出时，IPC 断开会让它启动的单条采集退出。正常关闭超过 5 秒时，由 Puppeteer 终止本次启动的浏览器进程组。
+
+macOS 同一用户、同一临时目录最多同时运行 3 个采集浏览器，等待约 15 秒仍无空位则报错。每次启动检查专用临时目录。只回收原进程已消失、临时目录和随机标记等信息都匹配的实例；无法确认归属时跳过。个人 Chrome、交互式登录、旧版未标记的浏览器不在清理范围内。
+
+修改后需运行 `pnpm run build` 更新实际执行的 `dist`。macOS 可用 `X_COLLECT_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" node --test tests/collector-browser.test.cjs` 测试强杀、冻结与并发；只用临时配置和模拟登录数据。
+
 ## 自动化:本机定时监控(launchd,推荐)
 
 单机 Mac 不必上 Docker —— monitor 直接用本机 Chrome 跑。`run-monitor.sh` 设好 PATH/代理/日志,launchd 每 4 小时触发:

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import puppeteer from "puppeteer-core";
+import { launchCollectorBrowser } from "./collector-browser";
 import { getXCookies, handlePageRequest } from "./tweet-fetch-client";
 import { fetchWatchedTimeline, readFeed } from "./monitor-timeline";
 import { assertXCooldown, attachXTraffic, XCooldownError, xRateLimitDeadline, X_RATE_LIMIT_EXIT_CODE } from "./x-round-traffic";
@@ -126,7 +126,7 @@ async function collectOnce(entry: string, directory: string, url: string): Promi
     // Collector output contains post text and filesystem details: do not copy it
     // into the parent service log. The receipt and saved post are the evidence.
     const child = spawn(process.execPath, [entry, url], {
-      cwd: directory, env: process.env, stdio: "ignore",
+      cwd: directory, env: process.env, stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
     child.once("error", reject);
     child.once("close", code => {
@@ -174,7 +174,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
   const inWindow = (id: string) => /^\d+$/.test(id) && BigInt(id) >= activationId;
   // A crash leaves an explicit partial receipt; exit status alone is never success.
   writePrivateJson(receiptFile, receipt);
-  let browser: Awaited<ReturnType<typeof puppeteer.launch>> | undefined;
+  let session: Awaited<ReturnType<typeof launchCollectorBrowser>> | undefined;
   let capture: ApiCapture | undefined;
   try {
     assertXCooldown();
@@ -213,11 +213,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
       let cookies: ReturnType<typeof getXCookies>;
       try { cookies = getXCookies(); }
       catch { receipt.status = "auth_required"; return receipt; }
-      browser = await puppeteer.launch({
-        executablePath: process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        headless: true, args: ["--no-sandbox"],
-      });
-      const anchor = await browser.newPage();
+      session = await launchCollectorBrowser();
+      const anchor = await session.browser.newPage();
       await anchor.setCookie(...cookies);
       let trafficFailure: unknown;
       timeline = await fetchWatchedTimeline(anchor, username, includeReplies,
@@ -289,8 +286,8 @@ export async function runRadarMonitor(): Promise<Receipt> {
     rememberPendingTweets(seen, key, fresh);
     writePrivateJson(seenFile, seen);
     receipt.pendingCount = fresh.length;
-    if (browser) await browser.close();
-    browser = undefined;
+    await session?.close();
+    session = undefined;
     let allChildrenSucceeded = true;
     const captured = new Set(completed);
     for (const tweet of fresh) {
@@ -359,7 +356,7 @@ export async function runRadarMonitor(): Promise<Receipt> {
     return receipt;
   } finally {
     capture?.close();
-    if (browser) await browser.close().catch(() => {});
+    await session?.close().catch(() => {});
     receipt.finishedAt = new Date().toISOString();
     writePrivateJson(receiptFile, receipt);
   }

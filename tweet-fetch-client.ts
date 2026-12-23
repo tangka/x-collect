@@ -4,7 +4,8 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import puppeteer, { CookieParam, HTTPRequest } from "puppeteer-core";
+import type { CookieParam, HTTPRequest } from "puppeteer-core";
+import { launchCollectorBrowser } from "./collector-browser";
 import { captureTweetJson } from "./tweet-json-fetcher";
 import { deepFind, extractReplyToPost } from "./tweet-extract";
 import { ReplyToPost } from "./types";
@@ -20,8 +21,6 @@ function findRoot(dir: string): string {
 }
 
 const ROOT = findRoot(__dirname);
-
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 const COOKIES_DB =
   process.env.COOKIES_DB ?? path.join(process.env.HOME!, "Library/Application Support/Google/Chrome/Default/Cookies");
@@ -96,7 +95,7 @@ export function handlePageRequest(request: HTTPRequest): void {
 export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
   const cookies = getXCookies();
   console.log(`注入 ${cookies.length} 个 x.com cookie`);
-  const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox"] });
+  const { browser, close } = await launchCollectorBrowser();
   return {
     async fetch(url: string): Promise<unknown> {
       assertXCooldown();
@@ -115,7 +114,7 @@ export async function createTweetJsonFetcher(): Promise<TweetJsonFetcher> {
         detachTraffic?.();
       }
     },
-    close: () => browser.close(),
+    close,
   };
 }
 

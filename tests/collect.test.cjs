@@ -93,26 +93,30 @@ test('cookie snapshots are removed after copy, open or query failures', async t 
 
 function detailResponse(status, json, operation = 'TweetDetail') {
   return {
-    url: () => `https://x.com/i/api/graphql/${operation}?token=QUERY_SECRET`,
+    url: () => `https://x.com/i/api/graphql/fixture/${operation}?token=QUERY_SECRET`,
     status: () => status,
     json: typeof json === 'function' ? json : async () => json,
   };
 }
 
 function detailPage(responses, options = {}) {
-  let listener;
-  let detached = false;
+  const handlers = new Map();
   return {
-    on(event, handler) { assert.equal(event, 'response'); listener = handler; },
-    off(event, handler) { assert.equal(event, 'response'); assert.equal(handler, listener); detached = true; },
+    on(event, handler) { assert.ok(!handlers.has(event)); handlers.set(event, handler); },
+    off(event, handler) { assert.equal(handler, handlers.get(event)); handlers.delete(event); },
+    close() { handlers.get('close')(); },
     url: () => options.location || 'https://x.com/test/status/200?token=PAGE_SECRET',
     async goto(url, settings) {
       assert.deepEqual(settings, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      for (const response of responses) listener(response);
+      for (const response of responses) {
+        const request = { url: response.url };
+        handlers.get('request')(request);
+        handlers.get('response')({ ...response, request: () => request });
+      }
       if (options.error) throw options.error;
       return { status: () => options.status || 200 };
     },
-    get detached() { return detached; },
+    get detached() { return handlers.size === 0; },
   };
 }
 
@@ -122,12 +126,20 @@ async function finishDetailCapture(t, page) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const result = captureTweetJson(page, 'https://x.com/test/status/200', findDetailTarget)
     .then(value => ({ value }), error => ({ error }));
-  for (let i = 0; i < 22; i++) {
+  for (let i = 0; i < 82; i++) {
     await new Promise(setImmediate);
     t.mock.timers.tick(500);
   }
   return result;
 }
+
+test('closing a capture tab rejects pending work and removes all browser listeners', async () => {
+  const page = detailPage([]);
+  const pending = captureTweetJson(page, 'https://x.com/test/status/200', findDetailTarget);
+  page.close();
+  await assert.rejects(pending, /page_closed/);
+  assert.equal(page.detached, true);
+});
 
 test('detail capture accepts valid data after navigation, HTTP and JSON failures', async t => {
   const target = { targetId: '200', errors: [{ code: 88, message: 'BODY_SECRET' }] };
@@ -198,14 +210,14 @@ test('only a verified target unavailable result gets the non-retryable error', a
   const entry = (id, type) => ({ entryId: `tweet-${id}`, content: {
     itemContent: { tweet_results: { result: { __typename: type } } },
   } });
-  const byId = id => `https://x.com/i/api/graphql/TweetResultByRestId?variables=${encodeURIComponent(JSON.stringify({ tweetId: id }))}`;
+  const byId = id => `https://x.com/i/api/graphql/fixture/TweetResultByRestId?variables=${encodeURIComponent(JSON.stringify({ tweetId: id }))}`;
   const cases = [
     { name: 'target tombstone', json: { entries: [entry('200', 'TweetTombstone')] }, unavailable: true },
     { name: 'target unavailable', json: { entries: [entry('200', 'TweetUnavailable')] }, unavailable: true },
     { name: 'other comment tombstone', json: { entries: [entry('201', 'TweetTombstone')] }, unavailable: false },
     { name: 'bound result by id', json: { data: { tweetResult: { result: { __typename: 'TweetUnavailable' } } } }, url: byId('200'), unavailable: true },
     { name: 'different result by id', json: { data: { tweetResult: { result: { __typename: 'TweetUnavailable' } } } }, url: byId('201'), unavailable: false },
-    { name: 'unbound result by id', json: { data: { tweetResult: { result: { __typename: 'TweetUnavailable' } } } }, url: 'https://x.com/i/api/graphql/TweetResultByRestId', unavailable: false },
+    { name: 'unbound result by id', json: { data: { tweetResult: { result: { __typename: 'TweetUnavailable' } } } }, url: 'https://x.com/i/api/graphql/fixture/TweetResultByRestId', unavailable: false },
     { name: 'HTTP failure stays retryable', json: { entries: [entry('200', 'TweetTombstone')] }, status: 429, unavailable: false },
   ];
   for (const item of cases) {

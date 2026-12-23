@@ -1,5 +1,5 @@
 import "dotenv/config";
-import puppeteer from "puppeteer-core";
+import { launchCollectorBrowser } from "./collector-browser";
 import * as path from "path";
 import * as fs from "fs";
 import { spawn } from "child_process";
@@ -25,7 +25,6 @@ function findRoot(dir: string): string {
 }
 const ROOT = findRoot(__dirname);
 
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 // 订阅清单优先读 X_WATCHLIST(主项目持有),否则回退 skill 本地 watchlist.json
 const WATCHLIST_FILE = process.env.X_WATCHLIST || path.join(ROOT, "watchlist.json");
 // 主项目多账号运行时会传 X_SEEN_FILE,避免两个账号或旧独立 monitor 共用水位。
@@ -132,11 +131,12 @@ function archiveOldDayLibraries(): void {
 
 function processUrl(url: string, library: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("node", [path.join(ROOT, "dist/collect/index.js"), url], {
+    const child = spawn(process.execPath, [path.join(ROOT, "dist/collect/index.js"), url], {
       cwd: ROOT,
-      stdio: "inherit",
+      stdio: ["inherit", "inherit", "inherit", "ipc"],
       env: { ...process.env, LIBRARY: library },
     });
+    child.once("error", reject);
     child.on("close", code => {
       if (code === 0) resolve();
       else reject(code === TWEET_UNAVAILABLE_EXIT_CODE
@@ -187,11 +187,7 @@ async function main() {
   const cookies = getXCookies();
   console.log(`Injecting ${cookies.length} x.com cookies`);
 
-  const browser = await puppeteer.launch({
-    executablePath: CHROME,
-    headless: true,
-    args: ["--no-sandbox"],
-  });
+  const { browser, close } = await launchCollectorBrowser();
 
   interface AccountWork { username: string; lastSeen: string; fresh: Tweet[]; coverageComplete: boolean; }
   const work: AccountWork[] = [];
@@ -264,7 +260,7 @@ async function main() {
       work.push({ username, lastSeen, fresh, coverageComplete });
     }
   } finally {
-    await browser.close();
+    await close();
   }
 
   // If every account we checked failed to even load, this is a systemic network/DNS

@@ -8,7 +8,8 @@ const { fetchTimeline, fetchWatchedTimeline, processWithRetry,
 
 function mockCollectExits(t, codes) {
   let attempts = 0;
-  t.mock.method(childProcess, "spawn", () => {
+  t.mock.method(childProcess, "spawn", (_command, _args, options) => {
+    assert.equal(options.stdio[3], "ipc");
     const child = new EventEmitter();
     const code = codes[attempts++];
     queueMicrotask(() => child.emit("close", code));
@@ -107,29 +108,50 @@ test("includeReplies merges Replies and Posts timelines without duplicates", asy
 test("partial API results are merged with rendered status links instead of suppressing DOM recovery", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let responseHandler;
+  let navigation;
   let domReads = 0;
   const page = {
     on(_event, handler) { responseHandler = handler; },
-    off() {},
-    async goto() {
+    off(event, handler) {
+      assert.equal(event, "response");
+      assert.equal(handler, responseHandler);
+      responseHandler = undefined;
+    },
+    async goto(_url, options) {
+      navigation = options.signal;
       responseHandler({
         url: () => "https://x.com/i/api/graphql/example/UserTweets",
+        status: () => 200,
+        ok: () => true,
         json: async () => ({ tweet_results: { result: {
           rest_id: "300", core: { user_results: { result: { legacy: { screen_name: "example" } } } },
         } } }),
       });
     },
     async $$() { return []; },
-    async $$eval() {
+    async $$eval(_selector, evaluate) {
       domReads++;
-      return ["https://x.com/example/status/200", "https://x.com/example/status/300",
-        "https://x.com/other/status/100"];
+      const links = ["/example/status/200", "/example/status/300", "/other/status/100"];
+      return evaluate(links.map(href => ({
+        querySelector: selector => selector.includes("User-Name") ? {
+          querySelector: () => ({ closest: () => ({ getAttribute: () => href }) }),
+        } : null,
+      })));
     },
     async title() { return "Example"; },
     url() { return "https://x.com/example"; },
   };
-  const result = await fetchTimeline(page, "example");
-  assert.equal(domReads, 1);
+  const pending = fetchTimeline(page, "example");
+  await new Promise(setImmediate);
+  t.mock.timers.tick(50_000);
+  const result = await pending;
+  assert.equal(navigation.aborted, true);
+  assert.equal(responseHandler, undefined);
+  // One initial read and a poll already in flight when the deadline wins.
+  assert.equal(domReads, 2);
+  t.mock.timers.tick(50_000);
+  await new Promise(setImmediate);
+  assert.equal(domReads, 2);
   assert.deepEqual(result.tweets.map(item => item.id), ["300", "200"]);
   assert.equal(result.timelineResponses, 1);
   assert.equal(result.searchAttempted, false);
