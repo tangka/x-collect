@@ -1,3 +1,10 @@
+import {
+  isAgyTranslationFallbackEnabled,
+  isCodexQuotaExhaustedError,
+  resolveAgyTranslationModel,
+  runAgyTranslation,
+} from "./agy-translator";
+
 type TranslationThread = {
   run(
     input: string,
@@ -11,7 +18,14 @@ type TranslationCodex = {
 
 export interface CodexTranslationOptions {
   codex?: TranslationCodex;
+  fallbackTranslator?: (input: {
+    prompt: string;
+    outputSchema: unknown;
+    signal: AbortSignal;
+    timeoutMs: number;
+  }) => Promise<{ finalResponse: string; model?: string }>;
   model?: string;
+  fallbackModel?: string;
   targetLang?: string;
   timeoutMs?: number;
   workingDirectory?: string;
@@ -109,6 +123,9 @@ export async function translateWithCodex(
     model,
   };
 
+  const startedAt = Date.now();
+  const prompt = buildTranslationPrompt(paragraphs, options.targetLang);
+  const outputSchema = translationOutputSchema(paragraphs.length);
   const timeoutMs = positiveInteger(
     options.timeoutMs ?? process.env.X_COLLECT_CODEX_TIMEOUT_MS,
     DEFAULT_TIMEOUT_MS,
@@ -119,14 +136,40 @@ export async function translateWithCodex(
   timeout.unref();
 
   try {
-    const turn = await codex.startThread(threadOptions).run(
-      buildTranslationPrompt(paragraphs, options.targetLang),
-      {
-        outputSchema: translationOutputSchema(paragraphs.length),
-        signal: abortController.signal,
-      },
-    );
-    return validateTranslations(JSON.parse(turn.finalResponse), paragraphs.length);
+    let finalResponse: string;
+    try {
+      const turn = await codex.startThread(threadOptions).run(
+        prompt,
+        { outputSchema, signal: abortController.signal },
+      );
+      finalResponse = turn.finalResponse;
+    } catch (primaryError) {
+      if (abortController.signal.aborted) throw timeoutError;
+      const canFallback = Boolean(options.fallbackTranslator) || isAgyTranslationFallbackEnabled();
+      if (!canFallback || !isCodexQuotaExhaustedError(primaryError)) {
+        throw primaryError;
+      }
+      const remainingMs = Math.max(60_000, timeoutMs - (Date.now() - startedAt));
+      const fallbackModel = resolveAgyTranslationModel(options.fallbackModel);
+      console.warn(`[codex-translator:fallback] Codex quota exhausted; retrying translation with Antigravity CLI (${fallbackModel})`);
+      const fallbackResult = options.fallbackTranslator
+        ? await options.fallbackTranslator({
+          prompt,
+          outputSchema,
+          signal: abortController.signal,
+          timeoutMs: remainingMs,
+        })
+        : await runAgyTranslation({
+          prompt,
+          outputSchema,
+          signal: abortController.signal,
+          timeoutMs: remainingMs,
+          model: options.fallbackModel,
+        });
+      finalResponse = fallbackResult.finalResponse;
+      console.log(`[codex-translator:fallback] translation completed via Antigravity CLI (${fallbackResult.model || fallbackModel})`);
+    }
+    return validateTranslations(JSON.parse(finalResponse), paragraphs.length);
   } catch (error) {
     if (abortController.signal.aborted) throw timeoutError;
     if (error instanceof SyntaxError) throw new Error("Codex SDK 翻译返回了无效 JSON");
