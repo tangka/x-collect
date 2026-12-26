@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   isAgyTranslationFallbackEnabled,
   isCodexQuotaExhaustedError,
@@ -91,6 +93,27 @@ function validateTranslations(value: unknown, expectedCount: number): string[] {
   return translations.map(item => item.trim());
 }
 
+// The radar translation lane supplies its own grant adapter. Standalone
+// collectors have no default credential, SDK key or cross-repo dependency.
+async function translateWithGrant(prompt: string, outputSchema: unknown, count: number,
+  signal: AbortSignal, remainingMs: number): Promise<string[] | null> {
+  const modulePath = process.env.X_COLLECT_OPENAI_GRANT_MODULE;
+  if (!modulePath || !isAbsolute(modulePath) || !process.env.RADAR_OPENAI_GRANT_FILE) return null;
+  try {
+    const { runGrantTurn } = await import(/* webpackIgnore: true */ pathToFileURL(modulePath).href);
+    const result = await runGrantTurn({ input: prompt, outputSchema, signal, remainingMs });
+    signal.throwIfAborted();
+    if (!result) return null;
+    const translated = validateTranslations(JSON.parse(result.finalResponse), count);
+    console.log(`[codex-translator:fallback] translation completed via OpenAI Responses API (${result.model})`);
+    return translated;
+  } catch {
+    signal.throwIfAborted();
+    console.warn("[codex-translator:fallback] grant adapter or translation unavailable");
+    return null;
+  }
+}
+
 export async function translateWithCodex(
   paragraphs: string[],
   options: CodexTranslationOptions = {},
@@ -145,11 +168,13 @@ export async function translateWithCodex(
       finalResponse = turn.finalResponse;
     } catch (primaryError) {
       if (abortController.signal.aborted) throw timeoutError;
-      const canFallback = Boolean(options.fallbackTranslator) || isAgyTranslationFallbackEnabled();
-      if (!canFallback || !isCodexQuotaExhaustedError(primaryError)) {
-        throw primaryError;
-      }
-      const remainingMs = Math.max(60_000, timeoutMs - (Date.now() - startedAt));
+      if (!isCodexQuotaExhaustedError(primaryError)) throw primaryError;
+      const grant = await translateWithGrant(prompt, outputSchema, paragraphs.length,
+        abortController.signal, timeoutMs - (Date.now() - startedAt));
+      if (grant) return grant;
+      const remainingMs = timeoutMs - (Date.now() - startedAt);
+      if (abortController.signal.aborted || remainingMs <= 0) throw timeoutError;
+      if (!options.fallbackTranslator && !isAgyTranslationFallbackEnabled()) throw primaryError;
       const fallbackModel = resolveAgyTranslationModel(options.fallbackModel);
       console.warn(`[codex-translator:fallback] Codex quota exhausted; retrying translation with Antigravity CLI (${fallbackModel})`);
       const fallbackResult = options.fallbackTranslator
@@ -166,8 +191,10 @@ export async function translateWithCodex(
           timeoutMs: remainingMs,
           model: options.fallbackModel,
         });
-      finalResponse = fallbackResult.finalResponse;
+      abortController.signal.throwIfAborted();
+      const translated = validateTranslations(JSON.parse(fallbackResult.finalResponse), paragraphs.length);
       console.log(`[codex-translator:fallback] translation completed via Antigravity CLI (${fallbackResult.model || fallbackModel})`);
+      return translated;
     }
     return validateTranslations(JSON.parse(finalResponse), paragraphs.length);
   } catch (error) {
