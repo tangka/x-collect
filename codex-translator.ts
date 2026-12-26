@@ -169,32 +169,32 @@ export async function translateWithCodex(
     } catch (primaryError) {
       if (abortController.signal.aborted) throw timeoutError;
       if (!isCodexQuotaExhaustedError(primaryError)) throw primaryError;
-      const grant = await translateWithGrant(prompt, outputSchema, paragraphs.length,
-        abortController.signal, timeoutMs - (Date.now() - startedAt));
+      const signal = abortController.signal;
+      const remainingMs = () => timeoutMs - (Date.now() - startedAt);
+      let cause = primaryError;
+      if (options.fallbackTranslator || isAgyTranslationFallbackEnabled()) {
+        const budget = remainingMs();
+        if (budget <= 0) throw timeoutError;
+        const fallbackModel = resolveAgyTranslationModel(options.fallbackModel);
+        console.warn(`[codex-translator:fallback] Codex quota exhausted; retrying translation with Antigravity CLI (${fallbackModel})`);
+        try {
+          const request = { prompt, outputSchema, signal, timeoutMs: budget };
+          const result = options.fallbackTranslator
+            ? await options.fallbackTranslator(request)
+            : await runAgyTranslation({ ...request, model: fallbackModel });
+          signal.throwIfAborted();
+          const translated = validateTranslations(JSON.parse(result.finalResponse), paragraphs.length);
+          console.log(`[codex-translator:fallback] translation completed via Antigravity CLI (${result.model || fallbackModel})`);
+          return translated;
+        } catch (error) {
+          signal.throwIfAborted();
+          cause = error;
+        }
+      }
+      if (remainingMs() <= 0) throw timeoutError;
+      const grant = await translateWithGrant(prompt, outputSchema, paragraphs.length, signal, remainingMs());
       if (grant) return grant;
-      const remainingMs = timeoutMs - (Date.now() - startedAt);
-      if (abortController.signal.aborted || remainingMs <= 0) throw timeoutError;
-      if (!options.fallbackTranslator && !isAgyTranslationFallbackEnabled()) throw primaryError;
-      const fallbackModel = resolveAgyTranslationModel(options.fallbackModel);
-      console.warn(`[codex-translator:fallback] Codex quota exhausted; retrying translation with Antigravity CLI (${fallbackModel})`);
-      const fallbackResult = options.fallbackTranslator
-        ? await options.fallbackTranslator({
-          prompt,
-          outputSchema,
-          signal: abortController.signal,
-          timeoutMs: remainingMs,
-        })
-        : await runAgyTranslation({
-          prompt,
-          outputSchema,
-          signal: abortController.signal,
-          timeoutMs: remainingMs,
-          model: options.fallbackModel,
-        });
-      abortController.signal.throwIfAborted();
-      const translated = validateTranslations(JSON.parse(fallbackResult.finalResponse), paragraphs.length);
-      console.log(`[codex-translator:fallback] translation completed via Antigravity CLI (${fallbackResult.model || fallbackModel})`);
-      return translated;
+      throw cause;
     }
     return validateTranslations(JSON.parse(finalResponse), paragraphs.length);
   } catch (error) {
